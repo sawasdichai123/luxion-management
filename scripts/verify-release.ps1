@@ -46,7 +46,8 @@ try {
         Version = $package.version
         Target = $targetTriple
         SHA256 = $hash
-        Pending = 'Manual Windows smoke test on a machine without Rust. Live provider tests require separate authorization.'
+        AutomatedChecks = 'Cargo tests passed using mock providers and readiness fixtures.'
+        Pending = 'Manual Windows smoke on a machine without Rust. Confirm provider and capability readiness before any separately authorized live prompt.'
     }
 }
 finally {

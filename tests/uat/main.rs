@@ -5,7 +5,11 @@ use std::time::{Duration, Instant};
 
 use luxion_management::app::Coordinator;
 use luxion_management::domain::{AccessMode, Provider, RunKind, RunStatus};
+use luxion_management::readiness::Readiness;
 use tempfile::TempDir;
+
+#[cfg(windows)]
+mod live_smoke;
 
 struct TestProject {
     _root: TempDir,
@@ -63,6 +67,7 @@ fn wait_for_run(app: &mut Coordinator) {
 fn selected_provider_and_thai_chat_are_persisted() {
     let project = TestProject::new();
     let mut app = project.open();
+    assert!(!app.live_enabled());
 
     let cases = [
         (Provider::Antigravity, "[mock:antigravity]"),
@@ -76,6 +81,7 @@ fn selected_provider_and_thai_chat_are_persisted() {
 
         assert_eq!(app.state.runs.len(), index + 1);
         let run = app.state.runs.last().unwrap();
+        assert!(!run.live);
         assert_eq!(run.request.provider, provider);
         assert_eq!(run.request.kind, RunKind::Chat);
         assert_eq!(run.request.prompt, prompt);
@@ -201,6 +207,8 @@ fn duplicate_submission_is_rejected_and_active_run_can_be_cancelled() {
     app.submit(Provider::Gpt, AccessMode::ReadOnly, "[mock:slow]".into())
         .unwrap();
     assert!(app.is_running());
+    assert!(app.set_live_enabled(true).is_err());
+    assert!(!app.live_enabled());
     assert!(
         app.submit(
             Provider::Antigravity,
@@ -254,4 +262,79 @@ fn reopening_an_interrupted_run_does_not_replay_it() {
         reopened.state.runs[0].result.as_ref().unwrap().status,
         RunStatus::Interrupted
     );
+}
+
+#[test]
+fn enabling_live_mode_keeps_unchecked_providers_idle_and_blocks_submission() {
+    let project = TestProject::new();
+    let mut app = project.open();
+    assert!(!app.live_enabled());
+
+    app.set_live_enabled(true).unwrap();
+    app.poll();
+    assert!(app.live_enabled());
+    assert!(!app.is_running());
+    assert!(app.state.runs.is_empty());
+
+    for provider in [Provider::Gpt, Provider::Antigravity] {
+        assert!(matches!(app.live_status(provider), Readiness::Unchecked));
+        for access in [AccessMode::ReadOnly, AccessMode::WorkspaceWrite] {
+            assert!(!app.live_allows(provider, access));
+            assert!(
+                app.submit(provider, access, "UAT: blocked chat".into())
+                    .is_err()
+            );
+        }
+        assert!(
+            app.propose_plan(provider, "UAT: blocked plan".into())
+                .is_err()
+        );
+    }
+
+    app.poll();
+    assert!(!app.is_running());
+    assert!(app.state.runs.is_empty());
+    assert!(app.state.plan.is_none());
+
+    app.set_live_enabled(false).unwrap();
+    assert!(!app.is_running());
+    assert!(app.state.runs.is_empty());
+    app.submit(Provider::Gpt, AccessMode::ReadOnly, "UAT: mock only".into())
+        .unwrap();
+    wait_for_run(&mut app);
+
+    assert_eq!(app.state.runs.len(), 1);
+    assert!(!app.state.runs[0].live);
+    assert!(app.state.runs[0].output.contains("[mock:gpt]"));
+}
+
+#[test]
+fn live_gate_blocks_sample_tasks_and_handoffs_without_replaying_them() {
+    let project = TestProject::new();
+    let mut app = project.open();
+    app.propose_plan(Provider::Gpt, "UAT: task gate using fixtures".into())
+        .unwrap();
+    wait_for_run(&mut app);
+
+    let plan = app.state.plan.as_ref().unwrap();
+    let first = plan.tasks[0].id.clone();
+    let second = plan.tasks[1].id.clone();
+    let handoff = plan.tasks[0].title.clone();
+    app.start_task(&first, None).unwrap();
+    wait_for_run(&mut app);
+    assert_eq!(app.state.runs.len(), 2);
+    assert!(app.state.runs[1].output.contains(handoff.as_str()));
+
+    app.set_live_enabled(true).unwrap();
+    assert!(app.start_task(&first, None).is_err());
+    assert!(app.start_task(&second, Some(handoff)).is_err());
+    app.poll();
+    assert!(!app.is_running());
+    assert_eq!(app.state.runs.len(), 2);
+    assert!(app.state.runs.iter().all(|run| !run.live));
+
+    app.set_live_enabled(false).unwrap();
+    app.poll();
+    assert!(!app.is_running());
+    assert_eq!(app.state.runs.len(), 2);
 }

@@ -4,10 +4,14 @@ use crate::domain::{
 };
 use crate::planning;
 use crate::providers::{self, ActiveRun};
+use crate::readiness::{self, Readiness, Verified};
 use crate::storage::Store;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+const READINESS_WINDOW: Duration = Duration::from_secs(90);
 
 pub struct Coordinator {
     pub state: ProjectState,
@@ -16,6 +20,17 @@ pub struct Coordinator {
     executable: PathBuf,
     active: Option<CurrentRun>,
     dirty: bool,
+    live_checks: [PendingCheck; 2],
+    codex_billing_confirmed: bool,
+}
+
+#[derive(Default)]
+enum PendingCheck {
+    #[default]
+    Unchecked,
+    Checking(Receiver<Result<Verified, String>>),
+    Ready(Verified),
+    Blocked(String),
 }
 
 struct CurrentRun {
@@ -27,12 +42,16 @@ impl Coordinator {
     pub fn open(database: &Path, mock_executable: PathBuf) -> Result<Self, String> {
         let store = Store::open(database).map_err(database_error)?;
         let mut state = store.load().map_err(database_error)?;
+        let reset_mode = state.plan_live;
         let mut recovered = false;
+        if state.plan_live {
+            swap_plan_mode(&mut state);
+        }
         for run in state.runs.iter_mut().filter(|run| run.result.is_none()) {
             run.result = Some(result_for(run, RunStatus::Interrupted, "แอปปิดก่อนงานเสร็จ"));
             recovered = true;
         }
-        if recovered {
+        if recovered || reset_mode {
             store.save(&state).map_err(database_error)?;
         }
         Ok(Self {
@@ -42,7 +61,83 @@ impl Coordinator {
             executable: mock_executable,
             active: None,
             dirty: false,
+            live_checks: Default::default(),
+            codex_billing_confirmed: false,
         })
+    }
+
+    pub fn live_enabled(&self) -> bool {
+        self.state.plan_live
+    }
+
+    pub fn set_live_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.require_idle()?;
+        if self.live_enabled() != enabled {
+            let mut updated = self.state.clone();
+            swap_plan_mode(&mut updated);
+            self.commit(updated)?;
+            self.live_checks = Default::default();
+            self.codex_billing_confirmed = false;
+            self.notice = None;
+        }
+        Ok(())
+    }
+
+    pub fn codex_billing_confirmed(&self) -> bool {
+        self.codex_billing_confirmed
+    }
+
+    pub fn confirm_codex_billing(&mut self, confirmed: bool) -> Result<(), String> {
+        self.require_idle()?;
+        if !self.live_enabled() {
+            return Err("เลือกโหมดจริงก่อนตรวจการตั้งค่า Codex".into());
+        }
+        if self.codex_billing_confirmed != confirmed {
+            self.codex_billing_confirmed = confirmed;
+            self.live_checks[provider_index(Provider::Gpt)] = PendingCheck::Unchecked;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_live_readiness(&mut self, provider: Provider) -> Result<(), String> {
+        self.require_idle()?;
+        if !self.live_enabled() {
+            return Err("เลือกโหมดจริงก่อนตรวจบัญชี".into());
+        }
+        let check = &mut self.live_checks[provider_index(provider)];
+        if matches!(check, PendingCheck::Checking(_)) {
+            return Ok(());
+        }
+        *check = PendingCheck::Checking(readiness::begin(provider, self.codex_billing_confirmed));
+        Ok(())
+    }
+
+    pub fn live_status(&self, provider: Provider) -> Readiness {
+        match &self.live_checks[provider_index(provider)] {
+            PendingCheck::Unchecked => Readiness::Unchecked,
+            PendingCheck::Checking(_) => Readiness::Checking,
+            PendingCheck::Ready(verified) if verified.checked.elapsed() < READINESS_WINDOW => {
+                Readiness::Ready(verified.summary.clone())
+            }
+            PendingCheck::Ready(_) => Readiness::Blocked("ผลตรวจเกิน 90 วินาที กรุณาตรวจใหม่".into()),
+            PendingCheck::Blocked(message) => Readiness::Blocked(message.clone()),
+        }
+    }
+
+    pub fn live_allows(&self, provider: Provider, access: AccessMode) -> bool {
+        self.live_enabled()
+            && providers::live_access_supported(provider, access)
+            && matches!(self.live_status(provider), Readiness::Ready(_))
+    }
+
+    pub fn task_access(&self, provider: Provider) -> AccessMode {
+        if self.live_enabled()
+            && !providers::live_access_supported(provider, AccessMode::WorkspaceWrite)
+        {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::WorkspaceWrite
+        }
     }
 
     pub fn set_workspace(&mut self, path: PathBuf) -> Result<(), String> {
@@ -60,6 +155,8 @@ impl Coordinator {
         updated.workspace = Some(path);
         updated.plan = None;
         updated.plan_revision_run_id = self.last_run_id();
+        updated.inactive_plan = None;
+        updated.inactive_plan_revision_run_id = self.last_run_id();
         self.commit(updated)
     }
 
@@ -110,6 +207,7 @@ impl Coordinator {
         let completed = |task_id: &str| {
             self.state.runs.iter().any(|run| {
                 run.request.workspace == *workspace
+                    && run.live == self.live_enabled()
                     && run.request.id >= self.state.plan_revision_run_id
                     && run.task_id.as_deref() == Some(task_id)
                     && succeeded(run)
@@ -126,6 +224,7 @@ impl Coordinator {
             && (excerpt.trim().is_empty()
                 || !self.state.runs.iter().any(|run| {
                     run.request.workspace == *workspace
+                        && run.live == self.live_enabled()
                         && succeeded(run)
                         && run.output.contains(excerpt)
                 }))
@@ -140,7 +239,7 @@ impl Coordinator {
         );
         self.launch(
             task.provider,
-            AccessMode::WorkspaceWrite,
+            self.task_access(task.provider),
             RunKind::Task,
             prompt,
             handoff,
@@ -159,6 +258,18 @@ impl Coordinator {
     }
 
     pub fn poll(&mut self) {
+        for check in &mut self.live_checks {
+            if let PendingCheck::Checking(receiver) = check {
+                match receiver.try_recv() {
+                    Ok(Ok(verified)) => *check = PendingCheck::Ready(verified),
+                    Ok(Err(message)) => *check = PendingCheck::Blocked(message),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        *check = PendingCheck::Blocked("การตรวจบัญชีจบโดยไม่มีผล".into())
+                    }
+                }
+            }
+        }
         for _ in 0..128 {
             let Some(active) = &self.active else { break };
             let id = active.id;
@@ -178,7 +289,7 @@ impl Coordinator {
                 Err(TryRecvError::Disconnected) => result_for(
                     self.current_record(id),
                     RunStatus::Failed,
-                    "CLI จำลองจบโดยไม่มีผลลัพธ์",
+                    "CLI จบโดยไม่มีผลลัพธ์",
                 ),
             };
             self.finish(id, result);
@@ -205,6 +316,20 @@ impl Coordinator {
         if prompt.trim().is_empty() {
             return Err("กรอกข้อความก่อนส่ง".into());
         }
+        let live = self.live_enabled();
+        let path = if live {
+            if !providers::live_access_supported(provider, access) {
+                return Err("CLI นี้ยังยืนยันสิทธิ์สำหรับโหมดที่เลือกไม่ได้".into());
+            }
+            match &self.live_checks[provider_index(provider)] {
+                PendingCheck::Ready(verified) if verified.checked.elapsed() < READINESS_WINDOW => {
+                    verified.executable.clone()
+                }
+                _ => return Err("ตรวจบัญชี โควต้า และเครดิตของผู้รับงานก่อนส่งจริง".into()),
+            }
+        } else {
+            self.executable.clone()
+        };
         let workspace = self.workspace()?.clone();
         if !workspace.is_dir() {
             return Err("โฟลเดอร์โปรเจกต์ไม่พร้อมใช้งาน".into());
@@ -228,16 +353,23 @@ impl Coordinator {
             output: String::new(),
             result: None,
             task_id,
+            live,
         });
         self.commit(updated)?;
         self.notice = None;
-        match providers::start_mock(request, &self.executable) {
+        let process = if live {
+            self.live_checks[provider_index(provider)] = PendingCheck::Unchecked;
+            providers::start_live(request, &path)
+        } else {
+            providers::start_mock(request, &path)
+        };
+        match process {
             Ok(process) => {
                 self.active = Some(CurrentRun { id, process });
                 Ok(())
             }
             Err(error) => {
-                let message = format!("เริ่ม CLI จำลองไม่ได้ ({error})");
+                let message = format!("เริ่ม CLI ไม่ได้ ({error})");
                 let result = result_for(self.current_record(id), RunStatus::Failed, &message);
                 self.finish(id, result);
                 self.poll();
@@ -315,6 +447,22 @@ fn succeeded(run: &RunRecord) -> bool {
     run.result
         .as_ref()
         .is_some_and(|result| result.status == RunStatus::Succeeded)
+}
+
+fn swap_plan_mode(state: &mut ProjectState) {
+    std::mem::swap(&mut state.plan, &mut state.inactive_plan);
+    std::mem::swap(
+        &mut state.plan_revision_run_id,
+        &mut state.inactive_plan_revision_run_id,
+    );
+    state.plan_live = !state.plan_live;
+}
+
+fn provider_index(provider: Provider) -> usize {
+    match provider {
+        Provider::Gpt => 0,
+        Provider::Antigravity => 1,
+    }
 }
 
 fn result_for(run: &RunRecord, status: RunStatus, message: &str) -> RunResult {

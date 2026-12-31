@@ -4,13 +4,24 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+mod windows_job;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const EXIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-pub(crate) struct MockProcess {
+pub(crate) struct CliProcess {
     child: Child,
-    stdout: Receiver<io::Result<String>>,
+    output: Receiver<ProcessLine>,
+    #[cfg(windows)]
+    job: Option<windows_job::ProcessJob>,
+}
+
+pub(crate) enum ProcessLine {
+    Stdout(io::Result<String>),
+    Diagnostic(String),
 }
 
 pub(crate) struct ProcessExit {
@@ -18,34 +29,59 @@ pub(crate) struct ProcessExit {
     pub(crate) cancelled: bool,
 }
 
-impl MockProcess {
-    pub(crate) fn start(
-        executable: &Path,
-        provider: &str,
-        workspace: &Path,
-        input: Vec<u8>,
-    ) -> io::Result<Self> {
-        let mut command = Command::new(executable);
+impl CliProcess {
+    pub(crate) fn start(mut command: Command, input: Vec<u8>, live: bool) -> io::Result<Self> {
         command
-            .args(["--mock-cli", provider])
-            .current_dir(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if live { Stdio::piped() } else { Stdio::null() });
         hide_console(&mut command);
+        #[cfg(windows)]
+        let job = live.then(windows_job::ProcessJob::new).transpose()?;
         let mut child = command.spawn()?;
-        let mut stdin = child.stdin.take().expect("mock child has piped stdin");
-        let stdout = child.stdout.take().expect("mock child has piped stdout");
+        #[cfg(windows)]
+        if let Some(job) = &job
+            && let Err(error) = job.assign(&child)
+        {
+            terminate_tree(&mut child);
+            let _ = child.wait();
+            return Err(error);
+        }
+        let mut stdin = child.stdin.take().expect("CLI child has piped stdin");
+        let stdout = child.stdout.take().expect("CLI child has piped stdout");
 
         thread::spawn(move || {
-            // Closing stdin after this write is the fixture's request delimiter.
+            // Closing stdin delimits the request and ends a single-turn stream session.
             let _ = stdin.write_all(&input);
         });
         let (sender, receiver) = mpsc::channel();
+        if let Some(stderr) = child.stderr.take() {
+            let sender = sender.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                while reader
+                    .read_until(b'\n', &mut buf)
+                    .is_ok_and(|read| read != 0)
+                {
+                    if sender
+                        .send(ProcessLine::Diagnostic(
+                            String::from_utf8_lossy(&buf).into_owned(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    buf.clear();
+                }
+            });
+        }
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let read_failed = line.is_err();
-                if sender.send(line).is_err() || read_failed {
+                let read_failed = line
+                    .as_ref()
+                    .is_err_and(|error| error.kind() != io::ErrorKind::InvalidData);
+                if sender.send(ProcessLine::Stdout(line)).is_err() || read_failed {
                     break;
                 }
             }
@@ -53,44 +89,72 @@ impl MockProcess {
 
         Ok(Self {
             child,
-            stdout: receiver,
+            output: receiver,
+            #[cfg(windows)]
+            job,
         })
     }
 
     pub(crate) fn collect(
         mut self,
         cancel: &AtomicBool,
-        mut on_line: impl FnMut(io::Result<String>),
+        mut on_line: impl FnMut(ProcessLine),
     ) -> ProcessExit {
-        let mut stdout_closed = false;
+        let mut output_closed = false;
         let mut cancelled = false;
+        let mut last_output = Instant::now();
+        let mut exited = None;
         let status = loop {
-            let status = self.child.try_wait();
-            match status {
-                Ok(Some(status)) if stdout_closed => break Ok(status),
-                Err(error) => {
-                    terminate_tree(&mut self.child);
-                    let _ = self.child.wait();
-                    break Err(error);
+            if exited.is_none() {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        last_output = Instant::now();
+                        // Finish any orphaned children that still hold the output pipes open.
+                        #[cfg(windows)]
+                        drop(self.job.take());
+                    }
+                    Err(error) => {
+                        self.stop();
+                        let _ = self.child.wait();
+                        break Err(error);
+                    }
+                    Ok(None) if !cancelled && cancel.load(Ordering::Acquire) => {
+                        cancelled = true;
+                        self.stop();
+                    }
+                    Ok(None) => {}
                 }
-                Ok(None) if !cancelled && cancel.load(Ordering::Acquire) => {
-                    cancelled = true;
-                    terminate_tree(&mut self.child);
-                }
-                _ => {}
             }
 
-            if stdout_closed {
+            if let Some(status) = exited
+                && (output_closed || last_output.elapsed() >= EXIT_DRAIN_GRACE)
+            {
+                break Ok(status);
+            }
+            if output_closed {
                 thread::sleep(POLL_INTERVAL);
             } else {
-                match self.stdout.recv_timeout(POLL_INTERVAL) {
-                    Ok(line) => on_line(line),
-                    Err(RecvTimeoutError::Disconnected) => stdout_closed = true,
+                match self.output.recv_timeout(POLL_INTERVAL) {
+                    Ok(line) => {
+                        last_output = Instant::now();
+                        on_line(line);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => output_closed = true,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
         };
         ProcessExit { status, cancelled }
+    }
+
+    fn stop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            drop(job);
+            return;
+        }
+        terminate_tree(&mut self.child);
     }
 }
 

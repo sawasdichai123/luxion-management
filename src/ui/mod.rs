@@ -1,6 +1,7 @@
 use crate::{
     app::Coordinator,
     domain::{AccessMode, Plan, Provider, RunKind, RunStatus},
+    readiness::Readiness,
 };
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText};
 use std::{path::PathBuf, time::Duration};
@@ -17,6 +18,7 @@ pub struct DesktopApp {
     provider: Provider,
     access: AccessMode,
     prompt: String,
+    other_mode_prompt: String,
     plan_draft: Option<Plan>,
     handoff_task: Option<String>,
     handoff_run: Option<u64>,
@@ -32,6 +34,7 @@ impl DesktopApp {
             provider: Provider::Gpt,
             access: AccessMode::ReadOnly,
             prompt: String::new(),
+            other_mode_prompt: String::new(),
             plan_draft: None,
             handoff_task: None,
             handoff_run: None,
@@ -58,7 +61,24 @@ impl DesktopApp {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Luxion Management");
-            ui.label(RichText::new("โหมดจำลอง · ไม่มีการเรียก AI จริง").strong());
+            let live = self.coordinator.live_enabled();
+            let (mode, switch) = if live {
+                ("โหมดจริง · ใช้โควต้าของบัญชีที่เลือก", "กลับไปโหมดจำลอง")
+            } else {
+                ("โหมดจำลอง · ไม่มีการเรียก AI จริง", "เปิดโหมดจริง")
+            };
+            ui.label(RichText::new(mode).strong());
+            if ui
+                .add_enabled(!self.coordinator.is_running(), egui::Button::new(switch))
+                .clicked()
+            {
+                let result = self.coordinator.set_live_enabled(!live);
+                if self.report(result) {
+                    std::mem::swap(&mut self.prompt, &mut self.other_mode_prompt);
+                    self.plan_draft = None;
+                    self.clear_handoff();
+                }
+            }
         });
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -127,7 +147,22 @@ impl DesktopApp {
                         "แก้ไขในโปรเจกต์",
                     );
                 });
-            if ui.add_enabled(can_send, egui::Button::new("ส่ง")).clicked() {
+            let live = self.coordinator.live_enabled();
+            let send = if live {
+                "ส่งจริง"
+            } else {
+                "ส่ง"
+            };
+            let propose = if live {
+                "ขอแผนจาก AI"
+            } else {
+                "เสนอแบ่งงาน"
+            };
+            let submit_enabled = can_send && self.run_allowed(self.provider, self.access);
+            if ui
+                .add_enabled(submit_enabled, egui::Button::new(send))
+                .clicked()
+            {
                 let result =
                     self.coordinator
                         .submit(self.provider, self.access, self.prompt.clone());
@@ -135,8 +170,10 @@ impl DesktopApp {
                     self.prompt.clear();
                 }
             }
+            let planning_enabled =
+                can_send && self.run_allowed(self.provider, AccessMode::ReadOnly);
             if ui
-                .add_enabled(can_send, egui::Button::new("เสนอแบ่งงาน"))
+                .add_enabled(planning_enabled, egui::Button::new(propose))
                 .on_hover_text("ส่งให้ผู้วางแผนที่เลือกในโหมดอ่านอย่างเดียว")
                 .clicked()
             {
@@ -151,6 +188,74 @@ impl DesktopApp {
                 }
             }
         });
+        let provider = self.provider;
+        if let Some(Readiness::Ready(_)) = self.live_readiness(ui, provider) {
+            if !self.coordinator.live_allows(provider, self.access) {
+                ui.label(format!(
+                    "{} ใช้สิทธิ์ {} ในโหมดจริงไม่ได้ เลือกสิทธิ์อื่นหรือเปลี่ยนผู้รับงาน",
+                    provider_label(&provider),
+                    access_label(&self.access)
+                ));
+            }
+            if !self.coordinator.live_allows(provider, AccessMode::ReadOnly) {
+                ui.label("การเสนอแบ่งงานต้องใช้สิทธิ์อ่านอย่างเดียว เลือกผู้วางแผนคนอื่น");
+            }
+        }
+    }
+
+    fn run_allowed(&self, provider: Provider, access: AccessMode) -> bool {
+        !self.coordinator.live_enabled()
+            || (matches!(self.coordinator.live_status(provider), Readiness::Ready(_))
+                && (provider != Provider::Gpt || self.coordinator.codex_billing_confirmed())
+                && self.coordinator.live_allows(provider, access))
+    }
+
+    fn live_readiness(&mut self, ui: &mut egui::Ui, provider: Provider) -> Option<Readiness> {
+        if !self.coordinator.live_enabled() {
+            return None;
+        }
+        if provider == Provider::Gpt {
+            ui.label("ใน ChatGPT เปิด Settings > Usage ปิด Auto reload และปิดการอนุญาตให้ใช้ banked resets หากมีตัวเลือกนี้");
+            let mut confirmed = self.coordinator.codex_billing_confirmed();
+            let checkbox = egui::Checkbox::new(&mut confirmed, "ยืนยันว่าตรวจการตั้งค่าข้างต้นแล้ว");
+            if ui
+                .add_enabled(!self.coordinator.is_running(), checkbox)
+                .changed()
+            {
+                let result = self.coordinator.confirm_codex_billing(confirmed);
+                self.report(result);
+            }
+        }
+        let status = self.coordinator.live_status(provider);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(provider_label(&provider));
+            let allowed = !matches!(status, Readiness::Checking) && !self.coordinator.is_running();
+            if ui
+                .add_enabled(allowed, egui::Button::new("ตรวจบัญชีและโควต้า"))
+                .on_hover_text("ตรวจสถานะผ่าน CLI โดยไม่ส่งข้อความให้ AI")
+                .clicked()
+            {
+                let result = self.coordinator.refresh_live_readiness(provider);
+                self.report(result);
+            }
+            match &status {
+                Readiness::Unchecked => {
+                    ui.label("ตรวจความพร้อมก่อนส่งงานจริง");
+                }
+                Readiness::Checking => {
+                    ui.spinner();
+                    ui.label("กำลังตรวจความพร้อม");
+                }
+                Readiness::Ready(detail) => {
+                    ui.strong("พร้อมส่งงานจริง");
+                    ui.label(detail);
+                }
+                Readiness::Blocked(reason) => {
+                    ui.colored_label(Color32::from_rgb(200, 113, 54), reason);
+                }
+            }
+        });
+        Some(status)
     }
 
     fn chat(&self, ui: &mut egui::Ui) {
@@ -169,6 +274,11 @@ impl DesktopApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(provider_label(&run.request.provider));
                             ui.label(kind_label(&run.request.kind));
+                            ui.label(if run.live {
+                                "รันจริง"
+                            } else {
+                                "จำลอง"
+                            });
                             ui.label(access_label(&run.request.access));
                             ui.label(match &run.result {
                                 Some(result) => status_label(&result.status),
@@ -176,6 +286,11 @@ impl DesktopApp {
                             });
                         });
                         ui.add(egui::Label::new(&run.request.prompt).selectable(true));
+                        if let Some(handoff) = &run.request.handoff {
+                            ui.collapsing("ข้อความที่แนบ", |ui| {
+                                ui.add(egui::Label::new(handoff).selectable(true));
+                            });
+                        }
                         if !run.output.is_empty() {
                             ui.separator();
                             ui.add(egui::Label::new(&run.output).selectable(true));
@@ -269,12 +384,13 @@ impl DesktopApp {
                 .map(String::as_str)
                 .collect();
             let ready = waiting.is_empty();
+            let access = self.coordinator.task_access(task.provider);
             ui.push_id(&task.id, |ui| {
                 ui.group(|ui| {
                     ui.set_width(ui.available_width());
                     ui.strong(format!("{} · {}", task.id, task.title));
                     ui.label(format!("ผู้รับงาน {}", provider_label(&task.provider)));
-                    ui.label(access_label(&AccessMode::WorkspaceWrite));
+                    ui.label(access_label(&access));
                     ui.label(format!("ขอบเขต {}", task.scope.join(", ")));
                     if !ready {
                         ui.label(format!("รอให้เสร็จ {}", waiting.join(", ")));
@@ -283,7 +399,9 @@ impl DesktopApp {
                     }
                     ui.label(format!("เสร็จเมื่อ {}", task.done_when));
                     if self.handoff_task.as_deref() == Some(&task.id) {
-                        self.handoff(ui, &task.id, ready);
+                        self.live_readiness(ui, task.provider);
+                        let allowed = self.run_allowed(task.provider, access);
+                        self.handoff(ui, &task.id, ready && allowed);
                     } else if ui
                         .add_enabled(!running && ready, egui::Button::new("ตรวจข้อมูลก่อนเริ่ม"))
                         .clicked()
@@ -301,6 +419,7 @@ impl DesktopApp {
         let state = &self.coordinator.state;
         state.runs.iter().any(|run| {
             Some(&run.request.workspace) == state.workspace.as_ref()
+                && run.live == self.coordinator.live_enabled()
                 && run.request.id >= state.plan_revision_run_id
                 && run.task_id.as_deref() == Some(task_id)
                 && run
@@ -318,6 +437,7 @@ impl DesktopApp {
             .iter()
             .filter(|run| {
                 Some(&run.request.workspace) == self.coordinator.state.workspace.as_ref()
+                    && run.live == self.coordinator.live_enabled()
                     && run
                         .result
                         .as_ref()
@@ -372,11 +492,16 @@ impl DesktopApp {
         if !valid_handoff {
             ui.label("ข้อความที่แนบต้องเป็นช่วงข้อความต่อเนื่องจากผลที่เลือก");
         }
+        let confirm = if self.coordinator.live_enabled() {
+            "ยืนยันรันงานจริง"
+        } else {
+            "ยืนยันเริ่มงาน"
+        };
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     task_ready && valid_handoff && !self.coordinator.is_running(),
-                    egui::Button::new("ยืนยันเริ่มงาน"),
+                    egui::Button::new(confirm),
                 )
                 .clicked()
             {
@@ -397,7 +522,10 @@ impl DesktopApp {
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.coordinator.poll();
-        if self.coordinator.is_running() {
+        let checking = [Provider::Gpt, Provider::Antigravity]
+            .iter()
+            .any(|provider| matches!(self.coordinator.live_status(*provider), Readiness::Checking));
+        if self.coordinator.is_running() || checking {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 

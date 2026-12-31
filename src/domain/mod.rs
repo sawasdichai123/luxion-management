@@ -69,6 +69,8 @@ pub struct RunRecord {
     pub output: String,
     pub result: Option<RunResult>,
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub live: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,4 +97,10 @@ pub struct ProjectState {
     pub plan: Option<Plan>,
     #[serde(default)]
     pub plan_revision_run_id: u64,
+    #[serde(default)]
+    pub plan_live: bool,
+    #[serde(default)]
+    pub inactive_plan: Option<Plan>,
+    #[serde(default)]
+    pub inactive_plan_revision_run_id: u64,
 }
