@@ -47,7 +47,7 @@ try {
         Target = $targetTriple
         SHA256 = $hash
         AutomatedChecks = 'Cargo tests passed using mock providers and readiness fixtures.'
-        Pending = 'Manual Windows smoke on a machine without Rust. Confirm provider and capability readiness before any separately authorized live prompt.'
+        Pending = 'Packaged executable smoke on the agreed Windows host. Live prompts require verified subscription readiness.'
     }
 }
 finally {

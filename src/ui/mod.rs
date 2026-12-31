@@ -3,8 +3,15 @@ use crate::{
     domain::{AccessMode, Plan, Provider, RunKind, RunStatus},
     readiness::Readiness,
 };
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText};
+use eframe::egui::{self, Align, FontData, FontDefinitions, FontFamily, Layout, Margin, RichText};
 use std::{path::PathBuf, time::Duration};
+
+mod theme;
+use theme::{AMBER, BLUE, CANVAS, INPUT, LIME, LINE, MUTED, RAIL, RED, SURFACE};
+
+pub fn app_icon() -> Option<egui::IconData> {
+    theme::icon(96)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -23,11 +30,24 @@ pub struct DesktopApp {
     handoff_task: Option<String>,
     handoff_run: Option<u64>,
     handoff_content: String,
+    logo: Option<egui::TextureHandle>,
+    show_quota: bool,
 }
 
 impl DesktopApp {
     pub fn new(coordinator: Coordinator, cc: &eframe::CreationContext<'_>) -> Self {
         configure_fonts(&cc.egui_ctx);
+        theme::configure(&cc.egui_ctx);
+        let logo = app_icon().map(|icon| {
+            cc.egui_ctx.load_texture(
+                "luxion-logo",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        });
         Self {
             coordinator,
             view: View::Chat,
@@ -39,6 +59,8 @@ impl DesktopApp {
             handoff_task: None,
             handoff_run: None,
             handoff_content: String::new(),
+            logo,
+            show_quota: false,
         }
     }
 
@@ -58,18 +80,97 @@ impl DesktopApp {
         self.handoff_content.clear();
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Luxion Management");
-            let live = self.coordinator.live_enabled();
-            let (mode, switch) = if live {
-                ("โหมดจริง · ใช้โควต้าของบัญชีที่เลือก", "กลับไปโหมดจำลอง")
-            } else {
-                ("โหมดจำลอง · ไม่มีการเรียก AI จริง", "เปิดโหมดจริง")
-            };
-            ui.label(RichText::new(mode).strong());
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.image((logo.id(), egui::vec2(32.0, 32.0)));
+            }
+            ui.label(RichText::new("Luxion").size(26.0).strong());
+        });
+        ui.add_space(24.0);
+        for (view, label) in [(View::Chat, "สนทนา"), (View::Plan, "แผนงาน")] {
+            let selected = view == self.view;
+            let label = RichText::new(label).color(if selected { LIME } else { MUTED });
+            let button = egui::Button::new(label)
+                .fill(if selected { SURFACE } else { RAIL })
+                .stroke(egui::Stroke::NONE)
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+            if ui.add(button).clicked() {
+                self.view = view;
+            }
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("บัญชีและโควต้า").color(MUTED))
+                    .fill(RAIL)
+                    .stroke(egui::Stroke::NONE)
+                    .min_size(egui::vec2(ui.available_width(), 36.0)),
+            )
+            .clicked()
+        {
+            self.show_quota = true;
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
             if ui
-                .add_enabled(!self.coordinator.is_running(), egui::Button::new(switch))
+                .add_enabled(
+                    !self.coordinator.is_running(),
+                    egui::Button::new("เลือกโฟลเดอร์")
+                        .min_size(egui::vec2(ui.available_width(), 34.0)),
+                )
+                .clicked()
+            {
+                self.choose_workspace();
+            }
+        });
+    }
+
+    fn choose_workspace(&mut self) {
+        let mut picker = rfd::FileDialog::new();
+        if let Some(workspace) = &self.coordinator.state.workspace {
+            picker = picker.set_directory(workspace);
+        }
+        if let Some(workspace) = picker.pick_folder() {
+            let result = self.coordinator.set_workspace(workspace);
+            if self.report(result) {
+                self.plan_draft = None;
+                self.clear_handoff();
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let live = self.coordinator.live_enabled();
+        let path = self.coordinator.state.workspace.as_deref();
+        let project = path
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let full_path = path.map(|path| path.display().to_string());
+        ui.horizontal_wrapped(|ui| {
+            let name = project.as_deref().unwrap_or("ยังไม่ได้เลือกโปรเจกต์");
+            let title = egui::Label::new(RichText::new(name).size(20.0).strong()).truncate();
+            ui.add_sized(
+                [ui.available_width().clamp(112.0, 350.0) * 0.75, 32.0],
+                title,
+            )
+            .on_hover_text(full_path.as_deref().unwrap_or(name));
+            if live {
+                theme::tag(ui, "โหมดจริง · ใช้โควต้า", RED);
+            } else {
+                theme::tag(ui, "โหมดจำลอง", BLUE);
+            }
+            let label = if live {
+                "กลับโหมดจำลอง"
+            } else {
+                "เปิดโหมดจริง"
+            };
+            if ui
+                .add_enabled(!self.coordinator.is_running(), egui::Button::new(label))
                 .clicked()
             {
                 let result = self.coordinator.set_live_enabled(!live);
@@ -79,49 +180,15 @@ impl DesktopApp {
                     self.clear_handoff();
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.coordinator.is_running(),
-                    egui::Button::new("เลือกโฟลเดอร์โปรเจกต์"),
-                )
-                .clicked()
-            {
-                let mut picker = rfd::FileDialog::new();
-                if let Some(workspace) = &self.coordinator.state.workspace {
-                    picker = picker.set_directory(workspace);
-                }
-                if let Some(workspace) = picker.pick_folder() {
-                    let result = self.coordinator.set_workspace(workspace);
-                    if self.report(result) {
-                        self.plan_draft = None;
-                        self.clear_handoff();
-                    }
-                }
-            }
-            let workspace = self
-                .coordinator
-                .state
-                .workspace
-                .as_ref()
-                .map(|path| path.to_string_lossy());
-            ui.label(workspace.as_deref().unwrap_or("ยังไม่ได้เลือกโปรเจกต์"));
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.view, View::Chat, "แชต");
-            ui.selectable_value(&mut self.view, View::Plan, "แผนงาน");
             if self.coordinator.is_running() {
                 ui.spinner();
-                ui.label("กำลังทำงาน");
-                if ui.button("ยกเลิกงาน").clicked() {
+                if ui.button(RichText::new("ยกเลิกงาน").color(RED)).clicked() {
                     self.coordinator.cancel();
                 }
             }
         });
         if let Some(message) = &self.coordinator.notice {
-            ui.colored_label(Color32::from_rgb(200, 113, 54), message);
+            ui.colored_label(AMBER, message);
         }
     }
 
@@ -160,7 +227,7 @@ impl DesktopApp {
             };
             let submit_enabled = can_send && self.run_allowed(self.provider, self.access);
             if ui
-                .add_enabled(submit_enabled, egui::Button::new(send))
+                .add_enabled(submit_enabled, theme::primary(send, submit_enabled))
                 .clicked()
             {
                 let result =
@@ -184,23 +251,54 @@ impl DesktopApp {
                     self.prompt.clear();
                     self.plan_draft = None;
                     self.clear_handoff();
-                    self.view = View::Plan;
+                    if !wide_layout(ui.ctx()) {
+                        self.view = View::Plan;
+                    }
                 }
             }
         });
-        let provider = self.provider;
-        if let Some(Readiness::Ready(_)) = self.live_readiness(ui, provider) {
-            if !self.coordinator.live_allows(provider, self.access) {
-                ui.label(format!(
-                    "{} ใช้สิทธิ์ {} ในโหมดจริงไม่ได้ เลือกสิทธิ์อื่นหรือเปลี่ยนผู้รับงาน",
-                    provider_label(&provider),
-                    access_label(&self.access)
-                ));
-            }
-            if !self.coordinator.live_allows(provider, AccessMode::ReadOnly) {
-                ui.label("การเสนอแบ่งงานต้องใช้สิทธิ์อ่านอย่างเดียว เลือกผู้วางแผนคนอื่น");
-            }
+        if self.coordinator.live_enabled() {
+            ui.horizontal_wrapped(|ui| {
+                match self.coordinator.live_status(self.provider) {
+                    Readiness::Ready(_) if self.run_allowed(self.provider, self.access) => {
+                        theme::tag(ui, "พร้อมส่งงานจริง", LIME);
+                    }
+                    Readiness::Ready(_) => {
+                        ui.colored_label(AMBER, "เปลี่ยนสิทธิ์หรือผู้รับงานก่อนส่ง");
+                    }
+                    Readiness::Checking => {
+                        ui.spinner();
+                        ui.label("กำลังตรวจบัญชี");
+                    }
+                    Readiness::Blocked(reason) => {
+                        ui.colored_label(AMBER, reason);
+                    }
+                    Readiness::Unchecked => {
+                        ui.label(RichText::new("ตรวจบัญชีและโควต้าก่อนส่ง").small().color(MUTED));
+                    }
+                }
+                if ui.button("บัญชีและโควต้า").clicked() {
+                    self.show_quota = true;
+                }
+            });
         }
+    }
+
+    fn quota_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_quota;
+        egui::Window::new("บัญชีและโควต้า")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(425.0)
+            .show(ctx, |ui| {
+                if self.coordinator.live_enabled() {
+                    provider_picker(ui, "quota_provider", &mut self.provider);
+                    self.live_readiness(ui, self.provider);
+                } else {
+                    ui.label("เปิดโหมดจริงจากแถบด้านบนเพื่อตรวจบัญชีที่เชื่อมไว้");
+                }
+            });
+        self.show_quota = open;
     }
 
     fn run_allowed(&self, provider: Provider, access: AccessMode) -> bool {
@@ -251,7 +349,7 @@ impl DesktopApp {
                     ui.label(detail);
                 }
                 Readiness::Blocked(reason) => {
-                    ui.colored_label(Color32::from_rgb(200, 113, 54), reason);
+                    ui.colored_label(AMBER, reason);
                 }
             }
         });
@@ -260,7 +358,10 @@ impl DesktopApp {
 
     fn chat(&self, ui: &mut egui::Ui) {
         let workspace = self.coordinator.state.workspace.as_ref();
+        ui.heading("สนทนา");
+        ui.add_space(7.0);
         egui::ScrollArea::vertical()
+            .id_salt("conversation_scroll")
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 let mut has_history = false;
@@ -269,57 +370,140 @@ impl DesktopApp {
                         continue;
                     }
                     has_history = true;
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(provider_label(&run.request.provider));
-                            ui.label(kind_label(&run.request.kind));
-                            ui.label(if run.live {
-                                "รันจริง"
-                            } else {
-                                "จำลอง"
-                            });
-                            ui.label(access_label(&run.request.access));
-                            ui.label(match &run.result {
-                                Some(result) => status_label(&result.status),
-                                None => "กำลังทำงาน",
-                            });
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() * 0.14).min(90.0));
+                        theme::card(INPUT).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("คุณ").small().strong().color(MUTED));
+                            ui.add(
+                                egui::Label::new(&run.request.prompt)
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                            if let Some(handoff) = &run.request.handoff {
+                                ui.collapsing("ข้อความที่แนบ", |ui| {
+                                    ui.add(egui::Label::new(handoff).wrap().selectable(true));
+                                });
+                            }
                         });
-                        ui.add(egui::Label::new(&run.request.prompt).selectable(true));
-                        if let Some(handoff) = &run.request.handoff {
-                            ui.collapsing("ข้อความที่แนบ", |ui| {
-                                ui.add(egui::Label::new(handoff).selectable(true));
-                            });
-                        }
+                    });
+                    theme::card(SURFACE).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let provider = run.request.provider;
+                        let accent = if provider == Provider::Gpt {
+                            LIME
+                        } else {
+                            BLUE
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(provider_label(&provider))
+                                    .strong()
+                                    .color(accent),
+                            );
+                            theme::tag(ui, kind_label(&run.request.kind), MUTED);
+                            theme::tag(
+                                ui,
+                                if run.live {
+                                    "รันจริง"
+                                } else {
+                                    "จำลอง"
+                                },
+                                if run.live { RED } else { BLUE },
+                            );
+                            ui.label(
+                                RichText::new(access_label(&run.request.access))
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            let (status, color) =
+                                match run.result.as_ref().map(|result| result.status) {
+                                    Some(RunStatus::Succeeded) => ("สำเร็จ", LIME),
+                                    Some(status) => (status_label(&status), AMBER),
+                                    None => ("กำลังทำงาน", BLUE),
+                                };
+                            theme::tag(ui, status, color);
+                        });
                         if !run.output.is_empty() {
-                            ui.separator();
-                            ui.add(egui::Label::new(&run.output).selectable(true));
+                            ui.add_space(3.0);
+                            if run.request.kind == RunKind::Plan
+                                && run
+                                    .result
+                                    .as_ref()
+                                    .is_some_and(|result| result.status == RunStatus::Succeeded)
+                            {
+                                ui.collapsing(
+                                    "ผลลัพธ์การเสนอแผน",
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(&run.output).wrap().selectable(true),
+                                        );
+                                    },
+                                );
+                            } else {
+                                ui.add(egui::Label::new(&run.output).wrap().selectable(true));
+                            }
                         }
                         if let Some(message) = run.result.as_ref().and_then(|r| r.message.as_ref())
                         {
-                            ui.label(message);
+                            ui.colored_label(AMBER, message);
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
                 }
                 if !has_history {
-                    ui.label("เลือกโปรเจกต์และผู้รับงาน แล้วส่งข้อความจากช่องด้านล่าง");
+                    theme::card(SURFACE).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("เริ่มสนทนา").size(21.0).strong());
+                        if workspace.is_some() {
+                            ui.label(
+                                RichText::new("เลือก GPT หรือ Antigravity แล้วพิมพ์งานที่ต้องการด้านล่าง")
+                                    .color(MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("เลือกโฟลเดอร์โปรเจกต์จากแถบซ้ายเพื่อเริ่มงาน").color(MUTED),
+                            );
+                        }
+                    });
                 }
             });
     }
 
     fn plan(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.plan_draft.is_some() {
-                self.edit_plan(ui);
-            } else if let Some(plan) = self.coordinator.state.plan.clone() {
-                self.review_plan(ui, plan);
-            } else if self.coordinator.is_running() {
-                ui.label("กำลังรอแผนจากผู้วางแผนที่เลือก");
-            } else {
-                ui.label("เปิดหน้าแชตแล้วกดเสนอแบ่งงาน เพื่อสร้างแผนสำหรับโปรเจกต์นี้");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("แผนงาน");
+            if let Some(plan) = &self.coordinator.state.plan {
+                let done = plan
+                    .tasks
+                    .iter()
+                    .filter(|task| self.task_succeeded(&task.id))
+                    .count();
+                theme::tag(ui, &format!("{done}/{} เสร็จ", plan.tasks.len()), LIME);
             }
         });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("plan_scroll")
+            .show(ui, |ui| {
+                if self.plan_draft.is_some() {
+                    self.edit_plan(ui);
+                } else if let Some(plan) = self.coordinator.state.plan.clone() {
+                    self.review_plan(ui, plan);
+                } else {
+                    theme::card(SURFACE).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.coordinator.is_running() {
+                            ui.label("กำลังประมวลผลงาน");
+                        } else {
+                            ui.strong("ยังไม่มีแผนงาน");
+                            ui.label(
+                                RichText::new("พิมพ์โจทย์ในหน้าสนทนาแล้วกดเสนอแบ่งงาน").color(MUTED),
+                            );
+                        }
+                    });
+                }
+            });
     }
 
     fn edit_plan(&mut self, ui: &mut egui::Ui) {
@@ -329,8 +513,9 @@ impl DesktopApp {
         };
         for task in &mut draft.tasks {
             ui.push_id(&task.id, |ui| {
-                ui.group(|ui| {
-                    ui.label(format!("รหัสงาน {}", task.id));
+                theme::card(SURFACE).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::tag(ui, &task.id, MUTED);
                     ui.label("ชื่องาน");
                     ui.text_edit_singleline(&mut task.title);
                     provider_picker(ui, "task_picker", &mut task.provider);
@@ -345,7 +530,7 @@ impl DesktopApp {
         }
         let (save, cancel) = ui
             .horizontal(|ui| {
-                let save = ui.button("บันทึกแผน").clicked();
+                let save = ui.add(theme::primary("บันทึกแผน", true)).clicked();
                 let cancel = ui.button("ยกเลิกการแก้ไข").clicked();
                 (save, cancel)
             })
@@ -367,7 +552,6 @@ impl DesktopApp {
     }
 
     fn review_plan(&mut self, ui: &mut egui::Ui, plan: Plan) {
-        ui.heading("ตรวจและเริ่มงาน");
         let running = self.coordinator.is_running();
         if ui
             .add_enabled(!running, egui::Button::new("แก้ไขแผน"))
@@ -386,16 +570,36 @@ impl DesktopApp {
             let ready = waiting.is_empty();
             let access = self.coordinator.task_access(task.provider);
             ui.push_id(&task.id, |ui| {
-                ui.group(|ui| {
+                theme::card(SURFACE).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.strong(format!("{} · {}", task.id, task.title));
-                    ui.label(format!("ผู้รับงาน {}", provider_label(&task.provider)));
-                    ui.label(access_label(&access));
-                    ui.label(format!("ขอบเขต {}", task.scope.join(", ")));
+                    ui.horizontal_wrapped(|ui| {
+                        let color = if task.provider == Provider::Gpt {
+                            LIME
+                        } else {
+                            BLUE
+                        };
+                        theme::tag(ui, provider_label(&task.provider), color);
+                        if !ready {
+                            theme::tag(ui, "รอขั้นก่อนหน้า", AMBER);
+                        } else if self.task_succeeded(&task.id) {
+                            theme::tag(ui, "เสร็จแล้ว", LIME);
+                        } else {
+                            theme::tag(ui, "พร้อมเริ่ม", BLUE);
+                        }
+                    });
+                    ui.label(RichText::new(&task.title).size(17.0).strong());
+                    ui.label(RichText::new(access_label(&access)).small().color(MUTED));
+                    ui.label(
+                        RichText::new(format!("ขอบเขต · {}", task.scope.join(", ")))
+                            .small()
+                            .color(MUTED),
+                    );
                     if !ready {
-                        ui.label(format!("รอให้เสร็จ {}", waiting.join(", ")));
-                    } else if self.task_succeeded(&task.id) {
-                        ui.label("งานนี้เสร็จแล้ว");
+                        ui.label(
+                            RichText::new(format!("ต้องทำก่อน · {}", waiting.join(", ")))
+                                .small()
+                                .color(AMBER),
+                        );
                     }
                     ui.label(format!("เสร็จเมื่อ {}", task.done_when));
                     if self.handoff_task.as_deref() == Some(&task.id) {
@@ -410,7 +614,7 @@ impl DesktopApp {
                         self.handoff_task = Some(task.id.clone());
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             });
         }
     }
@@ -498,11 +702,9 @@ impl DesktopApp {
             "ยืนยันเริ่มงาน"
         };
         ui.horizontal(|ui| {
+            let enabled = task_ready && valid_handoff && !self.coordinator.is_running();
             if ui
-                .add_enabled(
-                    task_ready && valid_handoff && !self.coordinator.is_running(),
-                    egui::Button::new(confirm),
-                )
+                .add_enabled(enabled, theme::primary(confirm, enabled))
                 .clicked()
             {
                 let handoff = self.handoff_run.map(|_| self.handoff_content.clone());
@@ -529,15 +731,48 @@ impl eframe::App for DesktopApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
-        egui::TopBottomPanel::top("project_header").show(ctx, |ui| self.header(ui));
+        let wide = wide_layout(ctx);
+        egui::SidePanel::left("luxion_navigation")
+            .resizable(false)
+            .exact_width(if wide { 174.0 } else { 142.0 })
+            .frame(theme::panel(RAIL, Margin::symmetric(12, 16)))
+            .show(ctx, |ui| self.navigation(ui));
+        egui::TopBottomPanel::top("project_header")
+            .frame(
+                theme::panel(RAIL, Margin::symmetric(16, 10))
+                    .stroke(egui::Stroke::new(1.0_f32, LINE)),
+            )
+            .show(ctx, |ui| self.header(ui));
         if self.view == View::Chat {
-            egui::TopBottomPanel::bottom("chat_composer").show(ctx, |ui| self.composer(ui));
+            if wide {
+                let width = (ctx.screen_rect().width() * 0.29).clamp(300.0, 460.0);
+                egui::SidePanel::right("plan_inspector")
+                    .resizable(false)
+                    .exact_width(width)
+                    .frame(theme::panel(RAIL, Margin::symmetric(14, 16)))
+                    .show(ctx, |ui| self.plan(ui));
+            }
+            egui::TopBottomPanel::bottom("chat_composer")
+                .frame(
+                    theme::panel(RAIL, Margin::symmetric(20, 12))
+                        .stroke(egui::Stroke::new(1.0_f32, LINE)),
+                )
+                .show(ctx, |ui| self.composer(ui));
         }
-        egui::CentralPanel::default().show(ctx, |ui| match self.view {
-            View::Chat => self.chat(ui),
-            View::Plan => self.plan(ui),
-        });
+        egui::CentralPanel::default()
+            .frame(theme::panel(CANVAS, Margin::symmetric(20, 16)))
+            .show(ctx, |ui| match self.view {
+                View::Chat => self.chat(ui),
+                View::Plan => self.plan(ui),
+            });
+        if self.show_quota {
+            self.quota_dialog(ctx);
+        }
     }
+}
+
+fn wide_layout(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() >= 1050.0
 }
 
 fn configure_fonts(ctx: &egui::Context) {
@@ -545,7 +780,7 @@ fn configure_fonts(ctx: &egui::Context) {
         return;
     };
     let fonts_dir = windows.join("Fonts");
-    let Some(data) = ["leelawad.ttf", "tahoma.ttf", "LeelawUI.ttf"]
+    let Some(data) = ["LeelawUI.ttf", "leelawad.ttf", "tahoma.ttf"]
         .iter()
         .find_map(|font| std::fs::read(fonts_dir.join(font)).ok())
     else {
@@ -557,8 +792,26 @@ fn configure_fonts(ctx: &egui::Context) {
     fonts
         .font_data
         .insert(name.clone(), FontData::from_owned(data).into());
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push(name.clone());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, name.clone());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push(name);
+    if let Ok(segoe) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
+        let name = "windows-ui".to_owned();
+        fonts
+            .font_data
+            .insert(name.clone(), FontData::from_owned(segoe).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, name);
     }
     ctx.set_fonts(fonts);
 }

@@ -39,10 +39,14 @@ fn launch() -> Result<(), String> {
         .map_err(|error| format!("เปิดฐานข้อมูล Luxion แบบใช้แอปเดียวไม่ได้ ({error})"))?;
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let coordinator = Coordinator::open(&local_data.join("history.sqlite3"), executable)?;
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 820.0])
+        .with_min_inner_size([760.0, 520.0]);
+    if let Some(icon) = luxion_management::ui::app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 780.0])
-            .with_min_inner_size([760.0, 520.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

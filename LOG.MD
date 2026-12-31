@@ -2,6 +2,16 @@
 
 บันทึกสิ่งที่ทำแล้ว ผลที่ตรวจได้ และสิ่งที่ยังค้าง เมื่อมีงานใหม่ให้เพิ่มรายการล่าสุดไว้ด้านบน ใช้วันที่ ค.ศ. รูปแบบ `YYYY-MM-DD` และเก็บรายการเดิมเพื่อให้ย้อนดูสถานะตามเวลาได้
 
+## 2026-12-31 — Redesign และโลโก้ Luxion 0.2.1
+
+- Antigravity ออกแบบเลย์เอาต์ด้วยบัญชี Google OAuth เดิม ตรวจโควต้า Gemini ก่อนส่งหนึ่งคำขอและปิดเครดิตเสริมต่อรอบ นำข้อเสนอมาใช้กับ navigation rail, แชตสองคอลัมน์คู่แผนงานบนหน้าต่างกว้าง, composer ติดด้านล่าง และหน้าต่างบัญชีกับโควต้า
+- สร้าง [โลโก้ Luxion](assets/luxion-logo.png) รูปตัว L สีไลม์ด้วย imagegen แบบบิวต์อิน ตรวจว่า PNG มีช่อง alpha และฝังในแถบด้านข้างกับไอคอนหน้าต่าง Windows
+- ตรวจ `cargo fmt --check`, Clippy, ชุดทดสอบ 18 กรณี และ Windows Release build ผ่าน ทดสอบไฟล์ `target/uat/0.2.1/luxion-management.exe` ด้วย checksum, CLI จำลองทั้งสอง และการเปิดหน้าต่างพร้อม SQLite บนเครื่องปัจจุบัน ตรวจหน้าจอจริงว่าแสดงโลโก้ แชต และแผนงานคู่กัน
+
+Prompt โลโก้ที่ใช้กับ imagegen
+
+> Use case: logo-brand. Design a single original app logo symbol for Luxion, a desktop workspace that routes projects between two AI collaborators. An elegant geometric uppercase L rendered as two broad angular paths that meet in one shared bend, with a clean diagonal cut creating distinctive negative space. Flat high-contrast electric chartreuse approximately #D9F779, one solid color only. Construct a balanced compact silhouette with heavy strokes, sharp drafted edges and visual legibility at 24px. Center on a square canvas with 12% transparent breathing room, as a production app icon asset. Genuine alpha transparency behind and within the cut, no background plate, no wordmark or text, no frame, no gradients, no shadow, no glow, no artificial texture, no 3D, no mockup.
+
 ## 2026-12-31 — ปิด UAT 0.2.0 สำหรับเครื่องปัจจุบัน
 
 - ผู้ใช้ยืนยันให้ใช้ผลทดสอบบนเครื่อง Windows ปัจจุบันเป็นเกณฑ์ปิด UAT อัปเดต [แผนพัฒนาและ UAT](DEVELOPMENT-PLAN.md) และ [Walkthrough.MD](Walkthrough.MD) ตามเกณฑ์นี้
