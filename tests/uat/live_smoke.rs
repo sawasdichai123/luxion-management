@@ -35,14 +35,27 @@ fn cross_provider_plan_workspace_edit_and_review() {
     let (_project, mut app) = open_live(true);
     let workspace = app.state.workspace.as_ref().unwrap().clone();
     let fixture = workspace.join(FIXTURE_PATH);
-    fs::write(&fixture, format!("{BEFORE}\n")).unwrap();
+    let proof_source = tempfile::Builder::new()
+        .prefix("LUXION_UAT_PROOF_")
+        .tempfile()
+        .unwrap();
+    let proof = proof_source.path().file_name().unwrap().to_str().unwrap();
+    let initial_content = format!("{BEFORE}\n{proof}\n");
+    fs::write(&fixture, &initial_content).unwrap();
 
     let antigravity = Provider::Antigravity;
     let gpt = Provider::Gpt;
     check(&mut app, antigravity, AccessMode::ReadOnly);
-    app.propose_plan(antigravity, format!(
-        "Return exactly two tasks for this disposable UAT workspace. The first task has id edit, +         provider gpt and no dependencies. Its only scope is {FIXTURE_PATH}, replace its line +         {BEFORE} with {AFTER}. The second task has id review, provider antigravity, +         depends_on [edit], and the same single-file scope. It must read that file and verify +         the changed content against the selected handoff, without editing. +         Do not execute either task. Use the specified schema."
-    )).expect("start one Antigravity planning turn");
+    let planning_prompt = format!(
+        "Return exactly two tasks for this disposable UAT workspace.
+         The first task has id edit, provider gpt and no dependencies. Its only scope is
+         {FIXTURE_PATH}. Replace its first line {BEFORE} with {AFTER}, preserving the second line.
+         The second task has id review, provider antigravity, depends_on [edit], and the same
+         single-file scope. It must read that file and verify the changed content against the
+         selected handoff without editing. Do not execute either task. Use the specified schema."
+    );
+    app.propose_plan(antigravity, planning_prompt)
+        .expect("start one Antigravity planning turn");
     let planning_run = finish(&mut app, antigravity, AccessMode::ReadOnly, RunKind::Plan);
     assert!(planning_run.request.handoff.is_none());
     assert_eq!(
@@ -50,7 +63,7 @@ fn cross_provider_plan_workspace_edit_and_review() {
         1,
         "planning must leave both workers idle"
     );
-    assert_eq!(fs::read_to_string(&fixture).unwrap(), format!("{BEFORE}\n"));
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), initial_content);
 
     let mut plan = app.state.plan.clone().expect("valid live plan");
     assert_eq!(plan.tasks.len(), 2);
@@ -63,15 +76,20 @@ fn cross_provider_plan_workspace_edit_and_review() {
     assert!(plan.tasks.iter().all(|task| task.scope == [FIXTURE_PATH]));
     // Review and confirm fixed instructions rather than executing free-form planner text.
     plan.tasks[0].title = format!(
-        "In this workspace change the only line of {FIXTURE_PATH} from {BEFORE} to {AFTER}. +         Use apply_patch or an available workspace edit tool. Do not edit any other file."
+        "In this workspace change the first line of {FIXTURE_PATH} from {BEFORE} to {AFTER}.
+         Preserve the existing second line verbatim. Use apply_patch or an available workspace
+         edit tool. Do not edit any other file."
     );
-    plan.tasks[0].done_when =
-        format!("The file contains the new line, and you reply with {AFTER}.");
+    plan.tasks[0].done_when = format!(
+        "The first line is {AFTER}, the second line is unchanged, and you reply with {AFTER}."
+    );
     plan.tasks[1].title = format!(
-        "Read {FIXTURE_PATH} and compare its line with the selected handoff. Do not edit any file."
+        "Read the actual file {FIXTURE_PATH} and compare its first line with the selected handoff.
+         Do not edit any file."
     );
     plan.tasks[1].done_when = format!(
-        "Verify the actual file and the handoff both contain {AFTER}, then reply with {REVIEW_OK}."
+        "Verify the file's first line and the handoff both contain {AFTER}, then reply with
+         {REVIEW_OK} followed by the entire second line of the file verbatim."
     );
     app.update_plan(plan).unwrap();
     assert!(app.start_task("review", None).is_err());
@@ -89,31 +107,39 @@ fn cross_provider_plan_workspace_edit_and_review() {
         .expect("start confirmed Codex edit");
     let edit = finish(&mut app, gpt, AccessMode::WorkspaceWrite, RunKind::Task);
     assert_eq!(edit.task_id.as_deref(), Some("edit"));
-    let handoff = edit
-        .output
-        .lines()
-        .find_map(|line| line.find(AFTER).map(|_| AFTER))
-        .expect("Codex returned the selected handoff marker");
-    assert_eq!(fs::read_to_string(&fixture).unwrap().trim_end(), AFTER);
+    assert!(
+        edit.output.contains(AFTER),
+        "Codex returned no handoff marker"
+    );
+    let edited_content = fs::read_to_string(&fixture).unwrap();
+    assert!(
+        edited_content.lines().eq([AFTER, proof]),
+        "unexpected workspace file contents"
+    );
     eprintln!("UAT Codex: verified actual bytes changed in the disposable workspace.");
 
     check(&mut app, antigravity, AccessMode::ReadOnly);
-    app.start_task("review", Some(handoff.to_owned()))
+    app.start_task("review", Some(AFTER.to_owned()))
         .expect("start confirmed read-only review");
     let review = finish(&mut app, antigravity, AccessMode::ReadOnly, RunKind::Task);
     assert_eq!(review.task_id.as_deref(), Some("review"));
     assert_eq!(review.request.handoff.as_deref(), Some(AFTER));
+    assert!(!review.request.prompt.contains(proof));
     assert!(
         review.output.contains(REVIEW_OK),
         "review did not confirm the actual file and handoff"
     );
-    assert_eq!(fs::read_to_string(&fixture).unwrap().trim_end(), AFTER);
+    assert!(
+        review.output.contains(proof),
+        "Antigravity did not return the proof held only in the workspace file"
+    );
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), edited_content);
     assert_eq!(
         app.state.runs.len(),
         3,
         "expected one planner and two confirmed tasks"
     );
-    eprintln!("UAT Antigravity: read-only review confirmed the selected Codex handoff.");
+    eprintln!("UAT Antigravity: read-only review matched the handoff and the file-only proof.");
 }
 
 fn open_live(codex: bool) -> (TestProject, Coordinator) {
