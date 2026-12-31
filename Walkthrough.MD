@@ -6,9 +6,11 @@
 
 ## รุ่นล่าสุด 0.2.1
 
+ไฟล์แจก Windows x64 อยู่ใน [Public Preview](https://github.com/sawasdichai123/luxion-management/releases/tag/v0.2.1-preview.1) พร้อม checksum และประกาศไลเซนส์ ดูวิธีเริ่มใช้งานใน [README](README.md)
+
 เปิด [Luxion Management 0.2.1](target/uat/0.2.1/luxion-management.exe) เพื่อใช้หน้าตาใหม่ที่ Antigravity เสนอ แถบด้านซ้ายใช้เปิดหน้าสนทนา แผนงาน และบัญชีกับโควต้า ส่วนหน้าต่างกว้างดูแผนงานควบคู่กับแชตได้ หน้าต่างแคบสลับมุมมองผ่านแถบเดิม แอปใช้ [โลโก้ Luxion](assets/luxion-logo.png) พื้นหลังโปร่งใสเป็นไอคอนหน้าต่างและเครื่องหมายในแอป
 
-รุ่นนี้เปิดในโหมดจำลองตามค่าเริ่มต้น **ผ่าน UAT บนเครื่อง Windows ปัจจุบันเมื่อ 1 มกราคม 2027** ทั้งการใช้งานผ่านหน้าจอด้วย CLI จำลอง และเส้นทางแบ่งงานข้ามสองฝั่งด้วยบัญชีจริงในชุดทดสอบ Release ซอร์สโค้ดอยู่ใน [GitHub repository แบบ Private](https://github.com/sawasdichai123/luxion-management)
+รุ่นนี้เปิดในโหมดจำลองตามค่าเริ่มต้น **ผ่าน UAT บนเครื่อง Windows ปัจจุบันเมื่อ 1 มกราคม 2027** ทั้งการใช้งานผ่านหน้าจอด้วย CLI จำลอง และเส้นทางแบ่งงานข้ามสองฝั่งด้วยบัญชีจริงในชุดทดสอบ Release ซอร์สโค้ดอยู่บน [GitHub](https://github.com/sawasdichai123/luxion-management)
 
 ### ผล UAT รุ่น 0.2.1 ผ่านหน้าจอ
 
