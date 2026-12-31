@@ -1,15 +1,21 @@
 use std::env;
 use std::ffi::OsStr;
+use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use luxion_management::domain::{AccessMode, Provider, RunKind, RunStatus};
+use luxion_management::app::Coordinator;
+use luxion_management::domain::{AccessMode, Provider, RunKind, RunRecord, RunStatus};
 use luxion_management::readiness::Readiness;
 
 use super::TestProject;
 
 const PROMPT: &str = "Reply with LUXION_UAT_OK only. Do not use tools or read/write files.";
 const MARKER: &str = "LUXION_UAT_OK";
+const FIXTURE_PATH: &str = "src/luxion-uat.txt";
+const BEFORE: &str = "LUXION_UAT_BEFORE";
+const AFTER: &str = "LUXION_UAT_AFTER";
+const REVIEW_OK: &str = "LUXION_UAT_REVIEW_OK";
 
 #[test]
 #[ignore = "requires separately authorized usage and verified Codex billing settings"]
@@ -23,12 +29,99 @@ fn antigravity_read_only() {
     run(Provider::Antigravity);
 }
 
-fn run(provider: Provider) {
+#[test]
+#[ignore = "requires verified subscriptions and three explicitly authorized live UAT requests"]
+fn cross_provider_plan_workspace_edit_and_review() {
+    let (_project, mut app) = open_live(true);
+    let workspace = app.state.workspace.as_ref().unwrap().clone();
+    let fixture = workspace.join(FIXTURE_PATH);
+    fs::write(&fixture, format!("{BEFORE}\n")).unwrap();
+
+    let antigravity = Provider::Antigravity;
+    let gpt = Provider::Gpt;
+    check(&mut app, antigravity, AccessMode::ReadOnly);
+    app.propose_plan(antigravity, format!(
+        "Return exactly two tasks for this disposable UAT workspace. The first task has id edit, +         provider gpt and no dependencies. Its only scope is {FIXTURE_PATH}, replace its line +         {BEFORE} with {AFTER}. The second task has id review, provider antigravity, +         depends_on [edit], and the same single-file scope. It must read that file and verify +         the changed content against the selected handoff, without editing. +         Do not execute either task. Use the specified schema."
+    )).expect("start one Antigravity planning turn");
+    let planning_run = finish(&mut app, antigravity, AccessMode::ReadOnly, RunKind::Plan);
+    assert!(planning_run.request.handoff.is_none());
+    assert_eq!(
+        app.state.runs.len(),
+        1,
+        "planning must leave both workers idle"
+    );
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), format!("{BEFORE}\n"));
+
+    let mut plan = app.state.plan.clone().expect("valid live plan");
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].id, "edit");
+    assert_eq!(plan.tasks[1].id, "review");
+    assert_eq!(plan.tasks[0].provider, gpt);
+    assert_eq!(plan.tasks[1].provider, antigravity);
+    assert!(plan.tasks[0].depends_on.is_empty());
+    assert_eq!(plan.tasks[1].depends_on, ["edit"]);
+    assert!(plan.tasks.iter().all(|task| task.scope == [FIXTURE_PATH]));
+    // Review and confirm fixed instructions rather than executing free-form planner text.
+    plan.tasks[0].title = format!(
+        "In this workspace change the only line of {FIXTURE_PATH} from {BEFORE} to {AFTER}. +         Use apply_patch or an available workspace edit tool. Do not edit any other file."
+    );
+    plan.tasks[0].done_when =
+        format!("The file contains the new line, and you reply with {AFTER}.");
+    plan.tasks[1].title = format!(
+        "Read {FIXTURE_PATH} and compare its line with the selected handoff. Do not edit any file."
+    );
+    plan.tasks[1].done_when = format!(
+        "Verify the actual file and the handoff both contain {AFTER}, then reply with {REVIEW_OK}."
+    );
+    app.update_plan(plan).unwrap();
+    assert!(app.start_task("review", None).is_err());
+    assert_eq!(
+        app.state.runs.len(),
+        1,
+        "blocked dependency must not start another run"
+    );
+    eprintln!(
+        "UAT planner: two validated tasks, explicit confirmation, and dependency gate passed."
+    );
+
+    check(&mut app, gpt, AccessMode::WorkspaceWrite);
+    app.start_task("edit", None)
+        .expect("start confirmed Codex edit");
+    let edit = finish(&mut app, gpt, AccessMode::WorkspaceWrite, RunKind::Task);
+    assert_eq!(edit.task_id.as_deref(), Some("edit"));
+    let handoff = edit
+        .output
+        .lines()
+        .find_map(|line| line.find(AFTER).map(|_| AFTER))
+        .expect("Codex returned the selected handoff marker");
+    assert_eq!(fs::read_to_string(&fixture).unwrap().trim_end(), AFTER);
+    eprintln!("UAT Codex: verified actual bytes changed in the disposable workspace.");
+
+    check(&mut app, antigravity, AccessMode::ReadOnly);
+    app.start_task("review", Some(handoff.to_owned()))
+        .expect("start confirmed read-only review");
+    let review = finish(&mut app, antigravity, AccessMode::ReadOnly, RunKind::Task);
+    assert_eq!(review.task_id.as_deref(), Some("review"));
+    assert_eq!(review.request.handoff.as_deref(), Some(AFTER));
+    assert!(
+        review.output.contains(REVIEW_OK),
+        "review did not confirm the actual file and handoff"
+    );
+    assert_eq!(fs::read_to_string(&fixture).unwrap().trim_end(), AFTER);
+    assert_eq!(
+        app.state.runs.len(),
+        3,
+        "expected one planner and two confirmed tasks"
+    );
+    eprintln!("UAT Antigravity: read-only review confirmed the selected Codex handoff.");
+}
+
+fn open_live(codex: bool) -> (TestProject, Coordinator) {
     assert!(
         flag_enabled("LUXION_LIVE_SMOKE"),
         "live smoke requires LUXION_LIVE_SMOKE=1"
     );
-    if provider == Provider::Gpt {
+    if codex {
         assert!(
             flag_enabled("LUXION_CODEX_BILLING_CHECKED"),
             "Codex live smoke requires LUXION_CODEX_BILLING_CHECKED=1 after checking billing"
@@ -41,12 +134,17 @@ fn run(provider: Provider) {
         app.set_live_enabled(true).is_ok(),
         "could not enter live mode"
     );
-    if provider == Provider::Gpt {
+    if codex {
         assert!(
             app.confirm_codex_billing(true).is_ok(),
             "could not record the billing check"
         );
     }
+    (project, app)
+}
+
+fn check(app: &mut Coordinator, provider: Provider, access: AccessMode) {
+    let previous_runs = app.state.runs.len();
     assert!(
         app.refresh_live_readiness(provider).is_ok(),
         "could not start the readiness check"
@@ -64,15 +162,26 @@ fn run(provider: Provider) {
             _ => panic!("{provider:?} readiness did not complete"),
         }
     };
-    assert!(app.state.runs.is_empty(), "readiness check created a run");
-    assert!(
-        app.live_allows(provider, AccessMode::ReadOnly),
-        "{provider:?} readiness did not grant read-only mode: {summary}"
+    assert_eq!(
+        app.state.runs.len(),
+        previous_runs,
+        "readiness check created a run"
     );
-    app.submit(provider, AccessMode::ReadOnly, PROMPT.to_owned())
-        .unwrap_or_else(|error| panic!("{provider:?} live run could not start: {error}"));
+    assert!(
+        app.live_allows(provider, access),
+        "{provider:?} readiness did not grant {access:?}: {summary}"
+    );
+    eprintln!("{provider:?} before live {access:?}: {summary}");
+}
+
+fn finish(
+    app: &mut Coordinator,
+    provider: Provider,
+    access: AccessMode,
+    kind: RunKind,
+) -> &RunRecord {
     assert!(matches!(app.live_status(provider), Readiness::Unchecked));
-    assert!(!app.live_allows(provider, AccessMode::ReadOnly));
+    assert!(!app.live_allows(provider, access));
 
     let run_deadline = Instant::now() + Duration::from_secs(90);
     while app.is_running() && Instant::now() < run_deadline {
@@ -86,16 +195,15 @@ fn run(provider: Provider) {
             app.poll();
             thread::sleep(Duration::from_millis(25));
         }
-        panic!("{provider:?} live run timed out: {summary}");
+        panic!("{provider:?} live run timed out");
     }
     app.poll();
 
-    assert_eq!(app.state.runs.len(), 1, "expected exactly one live run");
-    let run = &app.state.runs[0];
+    let run = app.state.runs.last().expect("expected confirmed live run");
     assert!(run.live);
     assert_eq!(run.request.provider, provider);
-    assert_eq!(run.request.access, AccessMode::ReadOnly);
-    assert_eq!(run.request.kind, RunKind::Chat);
+    assert_eq!(run.request.access, access);
+    assert_eq!(run.request.kind, kind);
     let status = run.result.as_ref().map(|result| result.status);
     assert_eq!(
         status,
@@ -105,12 +213,22 @@ fn run(provider: Provider) {
             .as_ref()
             .and_then(|result| result.message.as_deref())
     );
+    assert!(matches!(app.live_status(provider), Readiness::Unchecked));
+    run
+}
+
+fn run(provider: Provider) {
+    let (_project, mut app) = open_live(provider == Provider::Gpt);
+    check(&mut app, provider, AccessMode::ReadOnly);
+    app.submit(provider, AccessMode::ReadOnly, PROMPT.to_owned())
+        .unwrap_or_else(|error| panic!("{provider:?} live run could not start: {error}"));
+    let run = finish(&mut app, provider, AccessMode::ReadOnly, RunKind::Chat);
     assert!(
         run.output.trim() == MARKER,
-        "{provider:?} live smoke did not return the exact expected marker: {summary}"
+        "{provider:?} live smoke did not return the exact expected marker"
     );
-    assert!(matches!(app.live_status(provider), Readiness::Unchecked));
-    eprintln!("{provider:?} live smoke passed; readiness: {summary}");
+    assert_eq!(app.state.runs.len(), 1, "expected exactly one live run");
+    eprintln!("{provider:?} live smoke passed.");
 }
 
 fn flag_enabled(name: &str) -> bool {
