@@ -1,0 +1,98 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Gpt,
+    Antigravity,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    Chat,
+    Plan,
+    Task,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Succeeded,
+    Partial,
+    Failed,
+    Cancelled,
+    QuotaExceeded,
+    AuthRequired,
+    NetworkError,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunRequest {
+    pub id: u64,
+    pub provider: Provider,
+    pub kind: RunKind,
+    pub workspace: PathBuf,
+    pub access: AccessMode,
+    pub prompt: String,
+    pub handoff: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RunEvent {
+    Started { id: u64 },
+    Output { id: u64, text: String },
+    Finished(RunResult),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunResult {
+    pub id: u64,
+    pub status: RunStatus,
+    pub output: String,
+    pub message: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunRecord {
+    pub request: RunRequest,
+    pub output: String,
+    pub result: Option<RunResult>,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub tasks: Vec<PlanTask>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTask {
+    pub id: String,
+    pub title: String,
+    pub provider: Provider,
+    pub scope: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub done_when: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProjectState {
+    pub workspace: Option<PathBuf>,
+    pub runs: Vec<RunRecord>,
+    pub plan: Option<Plan>,
+    #[serde(default)]
+    pub plan_revision_run_id: u64,
+}

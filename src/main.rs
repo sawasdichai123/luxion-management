@@ -1,0 +1,54 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use luxion_management::{app::Coordinator, providers, ui::DesktopApp};
+use std::{env, fs, path::PathBuf, process::ExitCode};
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mock-cli")) {
+        return providers::run_mock_cli(args);
+    }
+    if let Err(error) = launch() {
+        eprintln!("{error}");
+        rfd::MessageDialog::new()
+            .set_title("Luxion Management")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(&error)
+            .show();
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn launch() -> Result<(), String> {
+    let local_data = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("XDG_DATA_HOME").map(PathBuf::from))
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or_else(|| "ไม่พบโฟลเดอร์ข้อมูลส่วนตัวของผู้ใช้".to_owned())?
+        .join("Luxion");
+    fs::create_dir_all(&local_data).map_err(|error| error.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(local_data.join("app.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.try_lock()
+        .map_err(|error| format!("เปิดฐานข้อมูล Luxion แบบใช้แอปเดียวไม่ได้ ({error})"))?;
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let coordinator = Coordinator::open(&local_data.join("history.sqlite3"), executable)?;
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1150.0, 780.0])
+            .with_min_inner_size([760.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Luxion Management",
+        options,
+        Box::new(|context| Ok(Box::new(DesktopApp::new(coordinator, context)))),
+    )
+    .map_err(|error| error.to_string())
+}

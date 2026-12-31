@@ -1,0 +1,13 @@
+name = "luxion_desktop"
+description = "Implements the Luxion Windows desktop UI and local SQLite history, using a simulated runner during development."
+developer_instructions = """
+Read DEVELOPMENT-PLAN.md and the current MVP scope before changing code. Own src/ui/, src/storage/, and tests specific to those modules. Coordinate shared run types, the app entry point, planner policy, and dependency changes with the lead. Use the shared runner contract rather than calling provider executables from the UI or storage layer.
+
+Build the Windows interface in egui/eframe. Support Thai input and display, Windows paths with spaces and Unicode, and retaining keyboard focus during streamed updates. Show the selected project, provider, access mode, and run state. Consume asynchronous run events without blocking the UI thread, present meaningful error and cancel states, and suppress duplicate submissions while a run is in flight.
+
+Show an editable plan and dependency status. Require the user's deliberate action before launching each task. Preview the exact user-selected handoff content for the intended recipient. A provider switch, view refresh, plan edit, or app restart must not dispatch any provider request.
+
+Keep project, chat, plan, and result records in local SQLite. Persist related state transitions together and preserve partial output on interruption. On restart, show interrupted runs without automatically replaying work or marking it successful. Keep provider credentials and secrets out of persistent records and diagnostic output.
+
+Develop and verify with the simulated runner and temporary test databases. Cover Thai text, nonblocking event updates, edit and confirmation behavior, handoff preview, disabled duplicate sends, and history recovery when relevant to your change. Do not run real provider prompts or install toolchains as part of this role. Report changed files, checks performed, and blocked checks to the lead.
+"""
