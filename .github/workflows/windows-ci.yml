@@ -21,8 +21,6 @@ jobs:
     env:
       LUXION_LIVE_SMOKE: "0"
       LUXION_CODEX_BILLING_CHECKED: "0"
-      TEMP: ${{ runner.temp }}
-      TMP: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +29,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:TEMP = (Get-Item -LiteralPath $env:RUNNER_TEMP -Force).FullName
+          $env:TMP = $env:TEMP
           rustup show
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup component add rust-docs
@@ -42,6 +42,8 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          $env:TEMP = (Get-Item -LiteralPath $env:RUNNER_TEMP -Force).FullName
+          $env:TMP = $env:TEMP
           $metadataJson = cargo metadata --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata is unavailable.' }
           $metadata = $metadataJson | ConvertFrom-Json
