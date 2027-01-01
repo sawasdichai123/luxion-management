@@ -86,6 +86,7 @@ fn plan(request: &RunRequest) -> String {
             "id": "backend",
             "title": "วางโครงส่วนประมวลผล",
             "provider": "gpt",
+            "access": "read_only",
             "scope": ["src/"],
             "depends_on": [],
             "done_when": format!("กำหนดข้อมูลและขั้นตอนให้รองรับโจทย์: {}", request.prompt)
@@ -94,6 +95,7 @@ fn plan(request: &RunRequest) -> String {
             "id": "desktop",
             "title": "สร้างส่วนติดต่อผู้ใช้",
             "provider": "antigravity",
+            "access": "read_only",
             "scope": ["src/ui/"],
             "depends_on": ["backend"],
             "done_when": "หน้าจอรับข้อมูลและแสดงผลจากส่วนประมวลผลได้"

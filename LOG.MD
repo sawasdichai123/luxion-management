@@ -2,6 +2,32 @@
 
 บันทึกสิ่งที่ทำแล้ว ผลที่ตรวจได้ และสิ่งที่ยังค้าง เมื่อมีงานใหม่ให้เพิ่มรายการล่าสุดไว้ด้านบน ใช้วันที่ ค.ศ. รูปแบบ `YYYY-MM-DD` และเก็บรายการเดิมเพื่อให้ย้อนดูสถานะตามเวลาได้
 
+## 2027-01-01 — Public Preview `v0.2.1-preview.3`
+
+- รวมการแก้จาก AGY Full Review ทั้ง 12 ข้อในชุด Windows x64 พร้อม ZIP, ไฟล์ SHA-256 และประกาศไลเซนส์ [GitHub Release และหลักฐาน CI](https://github.com/sawasdichai123/luxion-management/releases/tag/v0.2.1-preview.3)
+- เกณฑ์เผยแพร่คือ Windows CI ของ commit ที่ติด tag ต้องผ่านการตรวจ Rust, ชุดทดสอบจำลอง, การแพ็ก ZIP และการรัน CLI จำลองทั้งสองจากไฟล์ที่แตกจาก ZIP จากนั้นตรวจ SHA-256 ของไฟล์แจกและตรวจการเปิดหน้าต่างบนเครื่อง Windows ที่ใช้ทำ UAT
+
+## 2027-01-01 — แก้ทั้ง 12 ข้อจาก AGY Full Review
+
+- ผู้ลงมือแก้โค้ด/สคริปต์/CI/เอกสารในรอบนี้: **AGY** (ทำงานแบบแก้ไขไฟล์ใน workspace ทดสอบเท่านั้น ไม่ใช้ shell/network/Live CLI และไม่รันชุดทดสอบเอง)
+- แก้ P2 verification failure ใน `src/providers/live.rs`: แยก `find_repo_root` ออกจาก `check_antigravity_workspace_scopes` เพื่อให้เทสต์ `antigravity_checks_git_and_jj_parent_workspaces_only` ส่ง `None` สำหรับกรณี `plain_child` ได้อย่างแน่นอนแม้ `%TEMP%` จะอยู่ใต้ `.git` ของเครื่องจริง โดยคงการค้นหา ancestor ของ Git/Jujutsu ในโค้ดจริงไว้เหมือนเดิม
+- **P3 #8 (`src/providers/protocol.rs`):** เพิ่มเงื่อนไข `exit.success() && !self.invalid_line && self.diagnostic.is_none() && self.denied && self.has_output()` สำหรับ `Partial` กรณีมีผลสำเร็จพร้อม denial ให้ `invalid_line` และ hard diagnostic ตกไปที่ `Failed`/diagnostic ที่เหมาะสม กรอง `response`/`agent_message` ว่างเพื่อรักษา JSON แผนที่สตรีมมาก่อน และเพิ่ม fixture unit tests
+- **P3 #9 (`src/process/mod.rs`):** ใช้ `exit_deadline` แบบคงที่หลัง child จบ (`EXIT_DRAIN_GRACE`) หรือหลังยกเลิก (`CANCEL_DRAIN_GRACE`), เปลี่ยนคิวเป็น `mpsc::sync_channel` พร้อมปล่อย receiver ก่อนหยุด child ใน `Drop`/`collect_with` เพื่อกัน deadlock, จำกัดความยาวบรรทัด stdout/stderr โดยส่ง stdout เกินขนาดเป็น `InvalidData` และตัด stderr อย่างปลอดภัยด้วย UTF-8 แบบ lossy พร้อม offline unit tests
+- **P3 #10 (`src/readiness/mod.rs`):** แยก `RecvTimeoutError::Timeout` จาก EOF และตรวจ timeout ก่อน `try_wait()`, เปลี่ยนช่องอ่าน stdout ของ `Probe` เป็น `ProbeLine` เพื่อตรวจจับผลเกิน 512 KiB โดยไม่ตัดเงียบ, ปฏิเสธ JSON-RPC response ที่มี `error` ไม่เป็น `null` แม้จะมี `result` และคงพฤติกรรมการยกเลิก พร้อม offline unit tests ที่ไม่เรียก CLI จริง
+- **P3 #11 (`src/ui/mod.rs`, `src/app/mod.rs`, `src/main.rs`):** เพิ่ม `workspace_title` ให้ drive root fallback เป็น full path, ปิดปุ่ม **บันทึกแผน** ระหว่างกำลังรัน, เพิ่ม `Coordinator::next_readiness_expiry` และตั้ง repaint ตามอายุ 90 วินาทีของ readiness indicator และล้างไฟล์ `desktop-ready` เดิมหลังถือ `app.lock` ในโหมด `--smoke-test` เท่านั้น พร้อม unit tests
+- **P3 #12 (`Cargo.toml`, `rust-toolchain.toml`, `scripts/package-preview.ps1`, `scripts/verify-no-rust.ps1`, `scripts/test-verify-no-rust.ps1`, `.github/workflows/windows-ci.yml`):** ระบุ `rust-version = "1.89"`, ล็อก toolchain เป็น `1.101.0`, เปลี่ยนการสร้าง ZIP ใน `package-preview.ps1` เป็น `[IO.Compression.ZipFile]::CreateFromDirectory` พร้อมตรวจ `rust-docs`, เพิ่ม `-MockOnly` และรองรับ `CARGO_TARGET_DIR` (โดยไม่บังคับใช้ Cargo เมื่อระบุ `-Binary`) ใน `verify-no-rust.ps1`, เพิ่มการตรวจพาธ temp ที่ resolve แล้วก่อนลบแบบ recursive และเคส `CARGO_TARGET_DIR` ใน `test-verify-no-rust.ps1`, และขยาย Windows CI ให้ติดตั้ง `rust-docs`, รัน `test-verify-no-rust.ps1`, แพ็ก preview และตรวจ `--mock-cli` จาก ZIP แบบ `-IsolatedHost -MockOnly` โดยคง `permissions: contents: read` และ `persist-credentials: false`
+- การตรวจออฟไลน์บน Windows ด้วย Rust 1.101.0 ผ่าน `cargo fmt --check`, Clippy และ 41 กรณี (unit 30 และ UAT 11) ข้าม live smoke 3 กรณี เทสยืนยันว่า dependency สาย A → B → C และผลส่งต่อเก่าถูกปิดเมื่อรันต้นทางใหม่ รวมถึงการหยุดโปรเซสลูกของ probe และการรักษาผลแผนเมื่อ CLI ส่งผลสุดท้ายเป็นข้อความว่าง
+- PowerShell ปฏิเสธไบนารีเก่าและ checksum ที่จับคู่ชื่อผิด แพ็กและตรวจ ZIP `0.2.1-preview.3` ผ่าน SHA-256, CLI จำลองทั้งสอง และการวาดเฟรมแรกของ `.exe` ที่แตกจาก ZIP บนเครื่องนี้โดยแยก Rust ออกจากโปรเซสทดสอบ ตรวจโหมด `-MockOnly` แยกต่างหากและแพ็กซ้ำในพาธ `CARGO_TARGET_DIR` ที่มีวงเล็บเหลี่ยมได้
+- AGY ใช้บัญชีสมาชิกเดิมเพื่อแก้โค้ดสองรอบ โดยตรวจโควต้าก่อนส่งและตั้ง `useG1Credits=false` ทั้งสองรอบ การทดสอบทั้งหมดใช้ CLI จำลองและ fixture ตรวจขั้นตอนที่เพิ่มใน CI บนเครื่องแล้ว
+
+## 2027-01-01 — แก้ผล Code Review ของ Luxion 0.2.1
+
+- เพิ่มสิทธิ์รายงานย่อย ให้แผนเก่าเริ่มแบบอ่านอย่างเดียว และให้ผู้ใช้ยืนยันการเขียนทุกรอบ เก็บแผน เลข revision และร่างข้อความแยกตามโฟลเดอร์และโหมดใน SQLite
+- ใช้ผลของรอบล่าสุดทั้งในการแสดงสถานะและตรวจ dependency บันทึกหมายเลขรอบต้นทางของ handoff และกันผลเก่าจากงานที่รันซ้ำแล้วล้มเหลว
+- ผูกไบนารีที่ตรวจแล้วกับ revision, snapshot ของไฟล์, target และ Rust toolchain ยืนยันว่าแพ็ก `0.2.1-preview.2` ได้เมื่อ snapshot ตรงกัน และสคริปต์ปฏิเสธเมื่อเพิ่มไฟล์ทดสอบหลัง build
+- Windows ผ่าน `cargo fmt --check`, Clippy แบบห้าม warning และชุดทดสอบ 21 กรณี ข้าม live smoke ทั้ง 3 กรณี ตรวจ ZIP ในเครื่องและ `.exe` ที่แตกออกมาผ่าน SHA-256, CLI จำลองทั้งสอง, SQLite และเฟรมแรก โดยใช้โปรเซสที่แยก Rust ออกบนเครื่องเดิม นำ `.exe` จาก Preview เดิมมาทดสอบซ้ำและยืนยันว่า smoke test ปฏิเสธเมื่อไม่มีสัญญาณเฟรมแรก
+- ทดลองให้ AGY CLI 1.6.7 รีวิว diff แบบอ่านอย่างเดียวด้วย Gemini Neon `xhigh` ซึ่งเป็นระดับสูงสุดที่ CLI ยืนยันสำหรับโมเดลนี้ ตรวจ Google OAuth และโควต้า Gemini ก่อนส่งทั้งสองครั้ง พร้อมปิด `useG1Credits` ทั้งคู่ รอบแรกและรอบส่งเฉพาะ diff ที่เกี่ยวข้องจบโดยไม่มีข้อความรีวิว จึงยังไม่มีข้อสรุปจาก AGY การทดสอบ UAT ทั้งหมดยังคงใช้ CLI จำลอง
+
 ## 2027-01-01 — เตรียม Open Source Public Preview
 
 - เพิ่ม [MIT License](LICENSE) สำหรับโค้ดและเอกสาร พร้อม [เงื่อนไขโลโก้แยกต่างหาก](assets/LOGO-LICENSE.md), [README](README.md) และ [SECURITY.md](SECURITY.md) สำหรับผู้ใช้และผู้ร่วมพัฒนา

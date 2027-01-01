@@ -8,9 +8,10 @@ pub enum Provider {
     Antigravity,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessMode {
+    #[default]
     ReadOnly,
     WorkspaceWrite,
 }
@@ -58,6 +59,7 @@ pub enum RunEvent {
 pub struct RunResult {
     pub id: u64,
     pub status: RunStatus,
+    #[serde(default)]
     pub output: String,
     pub message: Option<String>,
     pub session_id: Option<String>,
@@ -69,8 +71,15 @@ pub struct RunRecord {
     pub output: String,
     pub result: Option<RunResult>,
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_run_id: Option<u64>,
     #[serde(default)]
     pub live: bool,
+}
+
+pub struct Handoff {
+    pub run_id: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,6 +94,8 @@ pub struct PlanTask {
     pub id: String,
     pub title: String,
     pub provider: Provider,
+    #[serde(default)]
+    pub access: AccessMode,
     pub scope: Vec<String>,
     pub depends_on: Vec<String>,
     pub done_when: String,
@@ -103,4 +114,22 @@ pub struct ProjectState {
     pub inactive_plan: Option<Plan>,
     #[serde(default)]
     pub inactive_plan_revision_run_id: u64,
+    #[serde(default)]
+    pub prompt_drafts: [String; 2],
+    #[serde(default)]
+    pub parked_workspaces: Vec<SavedWorkspace>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedWorkspace {
+    pub path: PathBuf,
+    pub mock: WorkspaceMode,
+    pub live: WorkspaceMode,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkspaceMode {
+    pub plan: Option<Plan>,
+    pub revision: u64,
+    pub prompt: String,
 }

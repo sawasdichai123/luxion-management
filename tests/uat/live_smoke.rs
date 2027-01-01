@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use luxion_management::app::Coordinator;
-use luxion_management::domain::{AccessMode, Provider, RunKind, RunRecord, RunStatus};
+use luxion_management::domain::{AccessMode, Handoff, Provider, RunKind, RunRecord, RunStatus};
 use luxion_management::readiness::Readiness;
 
 use super::TestProject;
@@ -75,6 +75,8 @@ fn cross_provider_plan_workspace_edit_and_review() {
     assert_eq!(plan.tasks[1].depends_on, ["edit"]);
     assert!(plan.tasks.iter().all(|task| task.scope == [FIXTURE_PATH]));
     // Review and confirm fixed instructions rather than executing free-form planner text.
+    plan.tasks[0].access = AccessMode::WorkspaceWrite;
+    plan.tasks[1].access = AccessMode::ReadOnly;
     plan.tasks[0].title = format!(
         "In this workspace change the first line of {FIXTURE_PATH} from {BEFORE} to {AFTER}.
          Preserve the existing second line verbatim. Use apply_patch or an available workspace
@@ -92,7 +94,10 @@ fn cross_provider_plan_workspace_edit_and_review() {
          {REVIEW_OK} followed by the entire second line of the file verbatim."
     );
     app.update_plan(plan).unwrap();
-    assert!(app.start_task("review", None).is_err());
+    assert!(
+        app.start_task("review", AccessMode::ReadOnly, None)
+            .is_err()
+    );
     assert_eq!(
         app.state.runs.len(),
         1,
@@ -103,10 +108,11 @@ fn cross_provider_plan_workspace_edit_and_review() {
     );
 
     check(&mut app, gpt, AccessMode::WorkspaceWrite);
-    app.start_task("edit", None)
+    app.start_task("edit", AccessMode::WorkspaceWrite, None)
         .expect("start confirmed Codex edit");
     let edit = finish(&mut app, gpt, AccessMode::WorkspaceWrite, RunKind::Task);
     assert_eq!(edit.task_id.as_deref(), Some("edit"));
+    let edit_id = edit.request.id;
     assert!(
         edit.output.contains(AFTER),
         "Codex returned no handoff marker"
@@ -119,8 +125,15 @@ fn cross_provider_plan_workspace_edit_and_review() {
     eprintln!("UAT Codex: verified actual bytes changed in the disposable workspace.");
 
     check(&mut app, antigravity, AccessMode::ReadOnly);
-    app.start_task("review", Some(AFTER.to_owned()))
-        .expect("start confirmed read-only review");
+    app.start_task(
+        "review",
+        AccessMode::ReadOnly,
+        Some(Handoff {
+            run_id: edit_id,
+            text: AFTER.to_owned(),
+        }),
+    )
+    .expect("start confirmed read-only review");
     let review = finish(&mut app, antigravity, AccessMode::ReadOnly, RunKind::Task);
     assert_eq!(review.task_id.as_deref(), Some("review"));
     assert_eq!(review.request.handoff.as_deref(), Some(AFTER));

@@ -2,6 +2,7 @@ mod fixture;
 mod live;
 mod protocol;
 
+pub(crate) use live::CODEX_ISOLATION_ARGS;
 pub use live::{AGY_LIVE_MODEL, configure_subscription_command, live_access_supported};
 
 use crate::domain::{Provider, RunEvent, RunKind, RunRequest};

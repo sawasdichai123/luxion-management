@@ -1,7 +1,9 @@
 use crate::domain::{AccessMode, Provider, RunKind, RunRequest};
 use serde_json::json;
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
@@ -14,11 +16,12 @@ const PLAN_SCHEMA: &str = r#"{
   "properties":{"tasks":{"type":"array","minItems":1,"items":{
     "type":"object",
     "additionalProperties":false,
-    "required":["id","title","provider","scope","depends_on","done_when"],
+    "required":["id","title","provider","access","scope","depends_on","done_when"],
     "properties":{
       "id":{"type":"string"},
       "title":{"type":"string"},
       "provider":{"type":"string","enum":["gpt","antigravity"]},
+      "access":{"type":"string","enum":["read_only","workspace_write"]},
       "scope":{"type":"array","minItems":1,"items":{"type":"string"}},
       "depends_on":{"type":"array","items":{"type":"string"}},
       "done_when":{"type":"string"}
@@ -38,6 +41,25 @@ const AGY_READ_ONLY_SETTINGS: &str = r#"{
     "deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)"]
   }
 }"#;
+
+pub(crate) const CODEX_ISOLATION_ARGS: &[&str] = &[
+    "-c",
+    r#"forced_login_method="chatgpt""#,
+    "-c",
+    r#"model_provider="openai""#,
+    "-c",
+    r#"web_search="disabled""#,
+    "-c",
+    "mcp_servers={}",
+    "-c",
+    "features.fast_mode=false",
+    "-c",
+    "features.multi_agent=false",
+    "-c",
+    "features.goals=false",
+    "-c",
+    "features.hooks=false",
+];
 
 pub fn configure_subscription_command(command: &mut Command, provider: Provider) {
     // Preserve the normal local sign-in location without forwarding ambient API keys, endpoint
@@ -107,16 +129,71 @@ pub(super) fn prepare(request: &RunRequest, executable: &Path) -> io::Result<(Co
 }
 
 fn check_antigravity_workspace(workspace: &Path) -> io::Result<()> {
-    let home = env::var_os("USERPROFILE")
-        .ok_or_else(|| permission_error("ไม่พบโฟลเดอร์ผู้ใช้สำหรับตรวจการตั้งค่า Antigravity"))?;
-    let global = Path::new(&home).join(".gemini").join("config");
-    check_extension_scope(&global)?;
+    let homes = antigravity_homes(
+        env::var_os("USERPROFILE"),
+        env::var_os("HOME"),
+        env::var_os("HOMEDRIVE"),
+        env::var_os("HOMEPATH"),
+    )?;
+    check_antigravity_workspace_in(workspace, &homes)
+}
 
-    // The CLI searches parent folders only when the selected folder belongs to Git or Jujutsu.
+fn antigravity_homes(
+    user_profile: Option<OsString>,
+    home: Option<OsString>,
+    home_drive: Option<OsString>,
+    home_path: Option<OsString>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut candidates = Vec::new();
+    if let Some(profile) = user_profile.filter(|value| !value.is_empty()) {
+        candidates.push(PathBuf::from(profile));
+    } else {
+        return Err(permission_error(
+            "ไม่พบโฟลเดอร์ผู้ใช้สำหรับตรวจการตั้งค่า Antigravity",
+        ));
+    }
+    if let Some(home) = home.filter(|value| !value.is_empty()) {
+        candidates.push(PathBuf::from(home));
+    }
+    if let (Some(drive), Some(path)) = (
+        home_drive.filter(|value| !value.is_empty()),
+        home_path.filter(|value| !value.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        candidates.push(PathBuf::from(combined));
+    }
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+    for candidate in candidates {
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|_| permission_error("เปิดโฟลเดอร์ผู้ใช้สำหรับตรวจการตั้งค่า Antigravity ไม่ได้"))?;
+        if seen.insert(canonical.clone()) {
+            resolved.push(canonical);
+        }
+    }
+    Ok(resolved)
+}
+
+fn check_antigravity_workspace_in(workspace: &Path, homes: &[PathBuf]) -> io::Result<()> {
+    for home in homes {
+        check_antigravity_home(home)?;
+    }
+
     let workspace = workspace.canonicalize()?;
-    let repo = workspace
+    let repo = find_repo_root(&workspace);
+    check_antigravity_workspace_scopes(&workspace, repo)
+}
+
+fn find_repo_root(workspace: &Path) -> Option<&Path> {
+    // The CLI searches parent folders only when the selected folder belongs to Git or Jujutsu.
+    workspace
         .ancestors()
-        .find(|directory| directory.join(".git").exists() || directory.join(".jj").exists());
+        .find(|directory| directory.join(".git").exists() || directory.join(".jj").exists())
+}
+
+fn check_antigravity_workspace_scopes(workspace: &Path, repo: Option<&Path>) -> io::Result<()> {
     for directory in workspace.ancestors() {
         empty_cli_config(
             &directory.join(".gemini").join("config.json"),
@@ -134,6 +211,19 @@ fn check_antigravity_workspace(workspace: &Path) -> io::Result<()> {
         if repo.is_none_or(|root| directory == root) {
             break;
         }
+    }
+    Ok(())
+}
+
+fn check_antigravity_home(home: &Path) -> io::Result<()> {
+    empty_cli_config(
+        &home.join(".gemini").join("config.json"),
+        ".gemini/config.json",
+    )?;
+    let global = home.join(".gemini").join("config");
+    check_extension_scope(&global)?;
+    for file in ["environment.json", "permissions.json"] {
+        empty_cli_config(&global.join(file), file)?;
     }
     Ok(())
 }
@@ -221,45 +311,30 @@ fn build_command(request: &RunRequest, executable: &Path) -> io::Result<(Command
                 AccessMode::ReadOnly => "read-only",
                 AccessMode::WorkspaceWrite => "workspace-write",
             };
-            command.args([
-                "--ask-for-approval",
-                "never",
-                "-c",
-                r#"forced_login_method="chatgpt""#,
-                "-c",
-                r#"model_provider="openai""#,
-                "-c",
-                r#"windows.sandbox="unelevated""#,
-                "-c",
-                r#"web_search="disabled""#,
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                "sandbox_workspace_write.writable_roots=[]",
-                "-c",
-                "sandbox_workspace_write.network_access=false",
-                "-c",
-                "sandbox_workspace_write.exclude_slash_tmp=true",
-                "-c",
-                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                "-c",
-                "features.fast_mode=false",
-                "-c",
-                "features.multi_agent=false",
-                "-c",
-                "features.goals=false",
-                "-c",
-                "features.hooks=false",
-                "exec",
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--json",
-                "--color",
-                "never",
-                "--sandbox",
-                sandbox,
-                "-",
-            ]);
+            command
+                .args(["--ask-for-approval", "never"])
+                .args(CODEX_ISOLATION_ARGS)
+                .args([
+                    "-c",
+                    r#"windows.sandbox="unelevated""#,
+                    "-c",
+                    "sandbox_workspace_write.writable_roots=[]",
+                    "-c",
+                    "sandbox_workspace_write.network_access=false",
+                    "-c",
+                    "sandbox_workspace_write.exclude_slash_tmp=true",
+                    "-c",
+                    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "exec",
+                    "--ignore-user-config",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "--color",
+                    "never",
+                    "--sandbox",
+                    sandbox,
+                    "-",
+                ]);
             prompt.into_bytes()
         }
         Provider::Antigravity => {
@@ -298,7 +373,7 @@ fn format_prompt(request: &RunRequest) -> String {
     }
     let mut prompt = String::new();
     if request.kind == RunKind::Plan {
-        prompt.push_str("Propose a Luxion task plan without editing any files. Assign workspace-write tasks to gpt. Assign read-only tasks to either gpt or antigravity. Give each task a unique ID, relative paths under this project, dependencies as task IDs, and a verifiable completion criterion. Respond in the language of the request. Return a single plain JSON object matching this schema, without Markdown fences or surrounding text.\n");
+        prompt.push_str("Propose a Luxion task plan without editing any files. Set access to read_only for reading, reviewing, or planning. Use workspace_write only for tasks that must edit files, and assign those tasks to gpt. Assign read_only tasks to either gpt or antigravity. Give each task a unique ID, relative paths under this project, dependencies as task IDs, and a verifiable completion criterion. Respond in the language of the request. Return a single plain JSON object matching this schema, without Markdown fences or surrounding text.\n");
         prompt.push_str(PLAN_SCHEMA);
         prompt.push_str("\n\n");
     }
@@ -315,7 +390,6 @@ fn format_prompt(request: &RunRequest) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     fn request(provider: Provider, kind: RunKind) -> RunRequest {
         RunRequest {
@@ -437,5 +511,156 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("mcp_config.json"));
         assert!(!error.to_string().contains("demo"));
+    }
+
+    #[test]
+    fn antigravity_checks_distinct_inherited_homes_and_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let alt_home = root.path().join("alt_home");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(alt_home.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+
+        let deduped = antigravity_homes(
+            Some(profile.clone().into_os_string()),
+            Some(profile.clone().into_os_string()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(deduped.len(), 1);
+
+        let distinct = antigravity_homes(
+            Some(profile.clone().into_os_string()),
+            Some(alt_home.clone().into_os_string()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(distinct.len(), 2);
+
+        let missing_profile =
+            antigravity_homes(None, Some(alt_home.clone().into_os_string()), None, None);
+        assert_eq!(
+            missing_profile.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let missing_home = antigravity_homes(
+            Some(profile.into_os_string()),
+            Some(root.path().join("missing-home").into_os_string()),
+            None,
+            None,
+        );
+        assert_eq!(
+            missing_home.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        fs::write(
+            alt_home
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+            r#"{"mcpServers":{"fixture":{"command":"demo"}}}"#,
+        )
+        .unwrap();
+        let error = check_antigravity_workspace_in(&workspace, &distinct).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("mcp_config.json"));
+    }
+
+    #[test]
+    fn antigravity_blocks_global_config_environment_and_permissions_files() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let global = home.join(".gemini").join("config");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let homes = vec![home.canonicalize().unwrap()];
+
+        // User settings.json remains allowed when explicitly overridden by --settings.
+        fs::write(global.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        check_antigravity_workspace_in(&workspace, &homes).unwrap();
+
+        for (path, category) in [
+            (
+                home.join(".gemini").join("config.json"),
+                ".gemini/config.json",
+            ),
+            (global.join("environment.json"), "environment.json"),
+            (global.join("permissions.json"), "permissions.json"),
+        ] {
+            fs::write(&path, r#"{"custom":true}"#).unwrap();
+            let error = check_antigravity_workspace_in(&workspace, &homes).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(category));
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn antigravity_checks_git_and_jj_parent_workspaces_only() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let homes = vec![home.canonicalize().unwrap()];
+
+        let plain_parent = root.path().join("plain");
+        let plain_child = plain_parent.join("child");
+        fs::create_dir_all(plain_parent.join(".agents")).unwrap();
+        fs::create_dir_all(&plain_child).unwrap();
+        fs::write(
+            plain_parent.join(".agents").join("permissions.json"),
+            r#"{"allow":["command(*)"]}"#,
+        )
+        .unwrap();
+        // Pass an explicit no-repo boundary so %TEMP% living under a real .git ancestor
+        // on the host cannot make this unit test depend on ambient filesystem layout.
+        let plain_child_canonical = plain_child.canonicalize().unwrap();
+        check_antigravity_workspace_scopes(&plain_child_canonical, None).unwrap();
+
+        let git_parent = root.path().join("git_repo");
+        let git_child = git_parent.join("child");
+        fs::create_dir_all(git_parent.join(".git")).unwrap();
+        fs::create_dir_all(git_parent.join(".agents")).unwrap();
+        fs::create_dir_all(&git_child).unwrap();
+        fs::write(
+            git_parent.join(".agents").join("environment.json"),
+            r#"{"EXTRA":"1"}"#,
+        )
+        .unwrap();
+        let git_parent_canonical = git_parent.canonicalize().unwrap();
+        let git_child_canonical = git_child.canonicalize().unwrap();
+        assert_eq!(
+            find_repo_root(&git_child_canonical),
+            Some(git_parent_canonical.as_path())
+        );
+        let error = check_antigravity_workspace_in(&git_child, &homes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("environment.json"));
+
+        let jj_parent = root.path().join("jj_repo");
+        let jj_child = jj_parent.join("child");
+        fs::create_dir_all(jj_parent.join(".jj")).unwrap();
+        fs::create_dir_all(jj_parent.join(".gemini")).unwrap();
+        fs::create_dir_all(&jj_child).unwrap();
+        fs::write(
+            jj_parent.join(".gemini").join("config.json"),
+            r#"{"override":true}"#,
+        )
+        .unwrap();
+        let jj_parent_canonical = jj_parent.canonicalize().unwrap();
+        let jj_child_canonical = jj_child.canonicalize().unwrap();
+        assert_eq!(
+            find_repo_root(&jj_child_canonical),
+            Some(jj_parent_canonical.as_path())
+        );
+        let error = check_antigravity_workspace_in(&jj_child, &homes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(".gemini/config.json"));
     }
 }

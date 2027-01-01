@@ -1,6 +1,7 @@
 param(
-    [string]$Binary = (Join-Path $PSScriptRoot '..\target\uat\0.2.0\luxion-management.exe'),
-    [switch]$IsolatedHost
+    [string]$Binary,
+    [switch]$IsolatedHost,
+    [switch]$MockOnly
 )
 
 Set-StrictMode -Version Latest
@@ -18,11 +19,104 @@ if (!$IsolatedHost -and ($rustCommands.Count -gt 0 -or $rustFiles.Count -gt 0)) 
     throw 'Rust was detected on this host. Use a Windows test environment without Rust, or use -IsolatedHost for a same-host smoke test.'
 }
 
+function Get-ExpectedChecksum {
+    param(
+        [Parameter(Mandatory)][string]$ChecksumPath,
+        [Parameter(Mandatory)][string]$BinaryName
+    )
+    if (!(Test-Path -LiteralPath $ChecksumPath -PathType Leaf)) {
+        throw 'The release checksum file is missing.'
+    }
+    $entries = @()
+    foreach ($line in (Get-Content -LiteralPath $ChecksumPath)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '^(?<hash>[0-9a-fA-F]{64}) [ *](?<name>.+)$') {
+            if ($Matches['name'] -ceq $BinaryName) {
+                $entries += $Matches['hash'].ToLowerInvariant()
+            }
+        }
+    }
+    if ($entries.Count -ne 1) {
+        throw "The release checksum file must contain exactly one entry for $BinaryName."
+    }
+    $entries[0]
+}
+
+function Assert-ReleaseInputs {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$BinaryDir,
+        [Parameter(Mandatory)][string]$ExpectedVersion,
+        [Parameter(Mandatory)][string]$ActualHash
+    )
+    $manifestPath = Join-Path $BinaryDir 'build-inputs.json'
+    if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw 'The build manifest is missing. Run verify-release.ps1 before running without -Binary.'
+    }
+    $verified = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    foreach ($field in @('Version', 'Target', 'Revision', 'Snapshot', 'SHA256')) {
+        if ($null -eq $verified.PSObject.Properties[$field] -or [string]::IsNullOrWhiteSpace([string]$verified.$field)) {
+            throw "The build manifest is missing required field '$field'. Run verify-release.ps1 again."
+        }
+    }
+    $arch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (!$arch) { $arch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $expectedTarget = switch ($arch) {
+        'AMD64' { 'x86_64-pc-windows-msvc' }
+        'ARM64' { 'aarch64-pc-windows-msvc' }
+        'x86'   { 'i686-pc-windows-msvc' }
+        default { throw "Unsupported Windows architecture '$arch' for release verification." }
+    }
+    if ($verified.Version -cne $ExpectedVersion) {
+        throw 'The verified executable version does not match Cargo.toml. Run verify-release.ps1 again.'
+    }
+    if ($verified.Target -cne $expectedTarget) {
+        throw 'The verified executable target does not match this host architecture. Run verify-release.ps1 again.'
+    }
+    if ($ActualHash -cne ([string]$verified.SHA256).ToLowerInvariant()) {
+        throw 'The executable does not match the build manifest SHA-256.'
+    }
+    . (Join-Path $PSScriptRoot 'release-inputs.ps1')
+    Push-Location -LiteralPath $RepoRoot
+    try {
+        $inputs = Get-LuxionReleaseInputs
+    }
+    finally {
+        Pop-Location
+    }
+    if ($verified.Revision -cne $inputs.Revision -or $verified.Snapshot -cne $inputs.Snapshot) {
+        throw 'The verified executable was built from different release inputs. Run verify-release.ps1 again.'
+    }
+}
+
+$verifyManifest = !$Binary
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$expectedVersion = $null
+if ($verifyManifest) {
+    $manifest = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw
+    $expectedVersion = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if (!$expectedVersion) { throw 'Pass -Binary with the path to the verified executable.' }
+    $targetDir = if ($env:CARGO_TARGET_DIR) {
+        if ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+            $env:CARGO_TARGET_DIR
+        } else {
+            Join-Path $repoRoot $env:CARGO_TARGET_DIR
+        }
+    } else {
+        Join-Path $repoRoot 'target'
+    }
+    $Binary = Join-Path $targetDir "uat\$expectedVersion\luxion-management.exe"
+}
 $binaryPath = (Resolve-Path -LiteralPath $Binary).Path
-$checksum = Join-Path (Split-Path -Parent $binaryPath) 'SHA256SUMS.txt'
-$expected = (Get-Content -Raw -LiteralPath $checksum).Trim().Split(' ')[0]
-if ((Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash -ne $expected) {
+$binaryDir = Split-Path -Parent $binaryPath
+$binaryName = [IO.Path]::GetFileName($binaryPath)
+$actualHash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$expectedChecksum = Get-ExpectedChecksum -ChecksumPath (Join-Path $binaryDir 'SHA256SUMS.txt') -BinaryName $binaryName
+if ($actualHash -cne $expectedChecksum) {
     throw 'The executable does not match the release checksum.'
+}
+if ($verifyManifest) {
+    Assert-ReleaseInputs -RepoRoot $repoRoot -BinaryDir $binaryDir -ExpectedVersion $expectedVersion -ActualHash $actualHash
 }
 
 $tempRoot = (Resolve-Path -LiteralPath $env:TEMP).Path.TrimEnd('\')
@@ -40,6 +134,7 @@ function New-IsolatedProcess {
     $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $start.EnvironmentVariables.Clear()
     $start.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
+    $start.EnvironmentVariables['WINDIR'] = $env:SystemRoot
     $start.EnvironmentVariables['PATH'] = (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
     foreach ($variable in @('USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP')) {
         $start.EnvironmentVariables[$variable] = $scratch.FullName
@@ -77,23 +172,36 @@ try {
             $process.Dispose()
         }
     }
-    $desktop = [Diagnostics.Process]::Start((New-IsolatedProcess))
-    try {
-        if (!$desktop.WaitForInputIdle(10000) -or $desktop.HasExited) {
-            throw 'The desktop process did not reach its GUI message loop.'
+    if (!$MockOnly) {
+        $start = New-IsolatedProcess
+        $start.Arguments = '--smoke-test'
+        $desktop = [Diagnostics.Process]::Start($start)
+        try {
+            $marker = Join-Path $scratch.FullName 'Luxion\desktop-ready'
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $rendered = $false
+            do {
+                if ($desktop.HasExited) { throw "The desktop process exited before rendering (exit $($desktop.ExitCode))." }
+                $rendered = (Test-Path -LiteralPath $marker) -and
+                    (([string](Get-Content -Raw -LiteralPath $marker)).Trim() -eq 'desktop-frame-rendered')
+                if (!$rendered) { Start-Sleep -Milliseconds 100 }
+            } while (!$rendered -and $timer.Elapsed.TotalSeconds -lt 15)
+            if (!$rendered) {
+                throw 'The main Luxion window did not report a rendered frame.'
+            }
+            if (!(Test-Path -LiteralPath (Join-Path $scratch.FullName 'Luxion\history.sqlite3'))) {
+                throw 'The desktop process did not create its isolated SQLite store.'
+            }
         }
-        if (!(Test-Path -LiteralPath (Join-Path $scratch.FullName 'Luxion\history.sqlite3'))) {
-            throw 'The desktop process did not create its isolated SQLite store.'
+        finally {
+            if (!$desktop.HasExited) { $desktop.Kill(); $desktop.WaitForExit() }
+            $desktop.Dispose()
         }
-    }
-    finally {
-        if (!$desktop.HasExited) { $desktop.Kill(); $desktop.WaitForExit() }
-        $desktop.Dispose()
     }
     [pscustomobject]@{
         Binary = $binaryPath
         Environment = $(if ($IsolatedHost) { 'Same host, Rust isolated from the child process' } else { 'Windows host with no Rust toolchain detected' })
-        Result = 'SHA-256, both packaged mock CLI streams and desktop startup passed'
+        Result = $(if ($MockOnly) { 'SHA-256 and both packaged mock CLI streams passed (GUI smoke skipped)' } else { 'SHA-256, both packaged mock CLI streams and desktop startup passed' })
     }
 }
 finally {

@@ -79,6 +79,13 @@ impl Stream {
         }
     }
 
+    fn has_output(&self) -> bool {
+        self.final_response
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || !self.output.is_empty()
+    }
+
     fn outcome(&self, exit: ProcessExit) -> (RunStatus, Option<&'static str>) {
         use RunStatus::{Cancelled, Failed, Interrupted, Partial, Succeeded};
 
@@ -89,29 +96,42 @@ impl Stream {
             return (Failed, Some("ตรวจสถานะโปรเซส CLI ไม่ได้"));
         };
         match self.terminal {
-            Some(Succeeded) if exit.success() && !self.invalid_line && !self.denied => {
+            Some(Succeeded)
+                if exit.success()
+                    && !self.invalid_line
+                    && self.diagnostic.is_none()
+                    && !self.denied =>
+            {
                 (Succeeded, None)
             }
-            Some(Succeeded) if self.denied => (Partial, Some(permission_message())),
+            Some(Succeeded)
+                if exit.success()
+                    && !self.invalid_line
+                    && self.diagnostic.is_none()
+                    && self.denied
+                    && self.has_output() =>
+            {
+                (Partial, Some(permission_message()))
+            }
             Some(Interrupted) => (Interrupted, Some("CLI หยุดก่อนงานเสร็จ")),
             _ => {
                 if let Some(problem) = self.diagnostic {
                     return problem.outcome();
                 }
+                if self.invalid_line {
+                    return (Failed, Some("ข้อมูลสตรีมจาก CLI ไม่ถูกต้อง"));
+                }
                 if self.denied {
                     return (
-                        if self.output.is_empty() {
-                            Failed
-                        } else {
+                        if exit.success() && self.has_output() {
                             Partial
+                        } else {
+                            Failed
                         },
                         Some(permission_message()),
                     );
                 }
-                if self.invalid_line {
-                    return (Failed, Some("ข้อมูลสตรีมจาก CLI ไม่ถูกต้อง"));
-                }
-                if !self.output.is_empty() {
+                if self.has_output() {
                     return (Partial, Some("CLI หยุดหลังส่งผลมาเพียงบางส่วน"));
                 }
                 (Failed, Some("CLI จบโดยไม่ได้ยืนยันผลสำเร็จ"))
@@ -124,7 +144,7 @@ impl Stream {
             "thread.started" => self.session_id = event["thread_id"].as_str().map(str::to_owned),
             "item.completed" if event["item"]["type"] == "agent_message" => {
                 let text = event["item"]["text"].as_str()?;
-                if self.collect_plan {
+                if self.collect_plan && !text.is_empty() {
                     self.final_response = Some(text.to_owned());
                 }
                 return Some(text);
@@ -164,13 +184,12 @@ impl Stream {
                 match result["status"].as_str() {
                     Some("SUCCESS") => {
                         self.terminal = Some(RunStatus::Succeeded);
-                        let response = result["response"].as_str();
-                        self.final_response =
-                            if self.collect_plan && result["structured_output"].is_object() {
-                                Some(result["structured_output"].to_string())
-                            } else {
-                                response.map(str::to_owned)
-                            };
+                        let response = result["response"].as_str().filter(|text| !text.is_empty());
+                        if self.collect_plan && result["structured_output"].is_object() {
+                            self.final_response = Some(result["structured_output"].to_string());
+                        } else if let Some(text) = response {
+                            self.final_response = Some(text.to_owned());
+                        }
                         if self.output.is_empty() {
                             return response;
                         }
@@ -406,5 +425,126 @@ mod tests {
         );
         assert_eq!(result.status, RunStatus::NetworkError);
         assert!(!result.message.unwrap().contains("sample endpoint"));
+    }
+
+    #[test]
+    fn success_with_denial_requires_valid_transport_nonempty_output_and_no_hard_diagnostic() {
+        let exit_ok = || ProcessExit {
+            status: Ok(ExitStatus::from_raw(0)),
+            cancelled: false,
+        };
+        let exit_fail = || ProcessExit {
+            status: Ok(ExitStatus::from_raw(1)),
+            cancelled: false,
+        };
+
+        // Non-zero exit with success + denial + output must fail, not become Partial.
+        let mut stream = Stream::new(Provider::Antigravity, false);
+        stream.read(line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"ผลบางส่วน"}}"#,
+        ));
+        stream.read(ProcessLine::Diagnostic("permission denied".into()));
+        assert_eq!(stream.finish(10, exit_fail()).status, RunStatus::Failed);
+
+        // Corrupt stdout line with success + denial + output must fail, not become Partial.
+        let mut stream = Stream::new(Provider::Antigravity, false);
+        stream.read(line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"ผลบางส่วน"}}"#,
+        ));
+        stream.read(line("not-json"));
+        stream.read(line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"ผลบางส่วน"}}"#,
+        ));
+        stream.read(ProcessLine::Diagnostic("permission denied".into()));
+        assert_eq!(stream.finish(11, exit_ok()).status, RunStatus::Failed);
+
+        // Hard diagnostic overrides success + denial.
+        let mut stream = Stream::new(Provider::Gpt, false);
+        stream.read(line(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ผลบางส่วน"}}"#,
+        ));
+        stream.read(line(r#"{"type":"turn.completed"}"#));
+        stream.read(line(
+            r#"{"type":"error","code":"permission_denied","message":"permission denied"}"#,
+        ));
+        stream.read(line(
+            r#"{"type":"error","code":"quota_exceeded","message":"quota exceeded"}"#,
+        ));
+        assert_eq!(
+            stream.finish(12, exit_ok()).status,
+            RunStatus::QuotaExceeded
+        );
+
+        // Clean exit with success + denial but empty output must fail, not become Partial.
+        let mut stream = Stream::new(Provider::Antigravity, false);
+        stream.read(line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#,
+        ));
+        stream.read(ProcessLine::Diagnostic("permission denied".into()));
+        assert_eq!(stream.finish(13, exit_ok()).status, RunStatus::Failed);
+
+        // Hard diagnostic without denial still overrides success event.
+        let mut stream = Stream::new(Provider::Gpt, false);
+        stream.read(line(r#"{"type":"turn.completed"}"#));
+        stream.read(line(
+            r#"{"type":"error","code":"auth_required","message":"auth required"}"#,
+        ));
+        assert_eq!(stream.finish(14, exit_ok()).status, RunStatus::AuthRequired);
+
+        // Invalid line without success event still fails even with denial and output.
+        let mut stream = Stream::new(Provider::Gpt, false);
+        stream.read(line(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ผลบางส่วน"}}"#,
+        ));
+        stream.read(ProcessLine::Stdout(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized",
+        ))));
+        stream.read(ProcessLine::Diagnostic("permission denied".into()));
+        assert_eq!(stream.finish(15, exit_ok()).status, RunStatus::Failed);
+    }
+
+    #[test]
+    fn empty_result_response_preserves_buffered_plan_json() {
+        let mut agy = Stream::new(Provider::Antigravity, true);
+        assert_eq!(
+            agy.read(line(
+                r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"{\"tasks\":[]}"}}"#
+            )),
+            None
+        );
+        assert_eq!(
+            agy.read(line(
+                r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#
+            )),
+            None
+        );
+        let result = agy.finish(
+            20,
+            ProcessExit {
+                status: Ok(ExitStatus::from_raw(0)),
+                cancelled: false,
+            },
+        );
+        assert_eq!(result.status, RunStatus::Succeeded);
+        assert_eq!(result.output, r#"{"tasks":[]}"#);
+
+        let mut codex = Stream::new(Provider::Gpt, true);
+        codex.read(line(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"tasks\":[]}"}}"#,
+        ));
+        codex.read(line(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":""}}"#,
+        ));
+        codex.read(line(r#"{"type":"turn.completed"}"#));
+        let result = codex.finish(
+            21,
+            ProcessExit {
+                status: Ok(ExitStatus::from_raw(0)),
+                cancelled: false,
+            },
+        );
+        assert_eq!(result.status, RunStatus::Succeeded);
+        assert_eq!(result.output, r#"{"tasks":[]}"#);
     }
 }

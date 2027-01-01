@@ -4,9 +4,64 @@
 
 เปิด [MEMORY.MD](MEMORY.MD) เพื่อดูว่าเอกสารแต่ละไฟล์ใช้ทำอะไร จากนั้นอ่าน [ขอบเขต MVP](DEVELOPMENT-SCOPE.md) ก่อนรับงาน และใช้ [แผนพัฒนาและ UAT](DEVELOPMENT-PLAN.md) เช็กเกณฑ์ผ่านของแต่ละช่วง ความเปลี่ยนแปลงที่เกิดขึ้นแล้วอยู่ใน [LOG.MD](LOG.MD)
 
+## Public Preview สำหรับ Windows x64
+
+ดาวน์โหลด ZIP และ `SHA256SUMS.txt` จาก [Luxion v0.2.1-preview.3](https://github.com/sawasdichai123/luxion-management/releases/tag/v0.2.1-preview.3) ตรวจ SHA-256 ของ ZIP แล้วแตกไฟล์และเปิด `luxion-management.exe` แอปเริ่มในโหมดจำลองและตัว `.exe` เปิดได้โดยไม่ต้องติดตั้ง Rust
+
+Release notes ระบุ commit และผล Windows CI ที่ใช้อนุมัติการเผยแพร่ ชุดตรวจ CI ใช้ CLI จำลองทั้งสองตัว รวมถึงสตรีมจาก `.exe` ที่แตกจาก ZIP
+
+## ซอร์สหลังแก้ Code Review P2/P3 ของ 0.2.1 (โดย AGY)
+
+**AGY** แก้ทั้ง 12 ข้อในสำเนาโปรเจกต์ แก้ P2 โดยเริ่มจาก dependency หลายขั้นและการตรวจไบนารีเก่า แล้วจึงแก้ P3 ผลตรวจบนเครื่อง Windows นี้บันทึกไว้ใน [LOG.MD](LOG.MD)
+
+### พฤติกรรมที่ปรับเพิ่มจาก P2 และ P3
+
+- **ความถูกต้องของแผนและ dependency (P2 #1):** คำนวณความสำเร็จของงานแบบ recursive ตามกราฟ `depends_on` หากงานต้นทางล้มเหลวหรือถูกรันซ้ำด้วย run ID ใหม่ งานปลายทางทั้งหมดจะไม่ถือว่าเสร็จ บล็อกการเริ่มงานถัดไป และตัดผลสำเร็จเก่าออกจากตัวเลือกส่งต่อ
+- **การจัดการโปรเซสและ probe บน Windows (P2 #2–#4, #9–#10):**
+  - readiness probe ใช้ `CREATE_NO_WINDOW` และ Windows Job Object (`ManagedChild`) เพื่อหยุดทั้ง child และ grandchild เมื่อ drop หรือเกินเวลา พร้อมส่ง isolation flags ชุดเดียวกับงานจริงให้ `codex app-server --stdio`
+  - การตรวจการตั้งค่า Antigravity ตรวจทั้ง `USERPROFILE`, `HOME` และ `HOMEDRIVE`/`HOMEPATH` (ตัดซ้ำหลัง canonicalize) รวมถึง `environment.json`, `permissions.json` และ `.gemini/config.json` ระดับ global แยก `find_repo_root` ออกจาก `check_antigravity_workspace_scopes` เพื่อให้ unit test กรณีไม่มี repo กำหนดขอบเขต `None` ได้แน่นอนแม้ `%TEMP%` อยู่ใต้ `.git`
+  - `CliProcess` ใช้ `exit_deadline` แบบคงที่หลังโปรเซสจบหรือยกเลิก (ไม่รีเซ็ตตามบรรทัดใหม่), จำกัดความยาวบรรทัด stdout/stderr และใช้ `sync_channel` แบบมีขอบเขต พร้อมคืน `receiver` ก่อนหยุดโปรเซสเพื่อกัน deadlock ตอน drop โดย stdout ที่ยาวเกินกำหนดจะถูกส่งเป็น `InvalidData` และ stderr ถูกตัดอย่างปลอดภัยด้วย UTF-8 แบบ lossy
+  - `readiness` แยก timeout ออกจาก EOF และตรวจ timeout ก่อน `try_wait()` เพื่อไม่คืน `Ok` หาก child เพิ่งจบพอดีตอนเกินเวลา ตรวจจับผลเกิน 512 KiB แทนการตัดเงียบ และปฏิเสธ JSON-RPC envelope ที่มี `error` ไม่ใช่ `null` แม้จะมี `result` อยู่ด้วย โดยคงพฤติกรรมการยกเลิกไว้
+- **กติกาโปรโตคอลสตรีม (P3 #8):** เฉพาะสตรีมที่จบปกติ (`exit.success()`), ไม่มี `invalid_line`, ไม่มี hard diagnostic, มีผลลัพธ์ไม่ว่าง และมี denial เท่านั้นจึงจะถูกจัดเป็น `Partial` และกรอง `response`/`agent_message` ว่างเพื่อไม่ให้ทับ JSON แผนที่สตรีมมาก่อนหน้า
+- **UI และ `--smoke-test` (P2 #5, #7, P3 #11):**
+  - `configure_fonts` fallback จาก `WINDIR` ไป `SystemRoot` และ `verify-no-rust.ps1` ส่งทั้งสองตัวแปร
+  - SQLite ใช้โหมดที่ลดการรอ fsync และ coalesce การบันทึก draft/stream chunk ใน `Coordinator` โดยยังคงบันทึกทันทีเมื่อเปลี่ยนสถานะ ปิดงาน หรือ `Drop`
+  - หากเลือก drive root (เช่น `\\?\C:\`) แถบหัวเรื่องจะ fallback เป็น full path แทน "ยังไม่ได้เลือกโปรเจกต์", ปุ่ม **บันทึกแผน** ถูกปิดระหว่างมีงานรันอยู่, `DesktopApp::update` ตั้ง repaint ตามอายุ 90 วินาทีที่เหลือของ readiness indicator และโหมด `--smoke-test` จะล้างไฟล์ `desktop-ready` เดิมหลังถือ app lock แล้วเท่านั้น
+- **Packaging, Toolchain และ CI (P2 #6, P3 #12):**
+  - `Cargo.toml` ระบุ `rust-version = "1.89"` (MSRV ตาม `File::try_lock` และ dependency metadata) และ `rust-toolchain.toml` ล็อกเวอร์ชัน `1.101.0`
+  - `package-preview.ps1` สร้าง ZIP ด้วย `[IO.Compression.ZipFile]::CreateFromDirectory` เพื่อรองรับพาธที่มีอักขระ wildcard (`[`, `]`) และแจ้งข้อความชัดเจนเมื่อขาด `rust-docs`
+  - `verify-no-rust.ps1` ตรวจ `build-inputs.json` และจับคู่ชื่อไฟล์ใน `SHA256SUMS.txt` เมื่อไม่ระบุ `-Binary`, รองรับ `CARGO_TARGET_DIR` ในการหาไบนารีเริ่มต้น (โดยไม่ต้องใช้ Cargo เมื่อระบุ `-Binary`) และเพิ่ม `-MockOnly` สำหรับ CI แบบไม่มี GUI (ยังคงรัน GUI smoke เป็นค่าเริ่มต้น)
+  - `test-verify-no-rust.ps1` ตรวจว่าโฟลเดอร์ fixture และ dist อยู่ใต้ `%TEMP%` ที่ resolve แล้วก่อนลบแบบ recursive และเพิ่มเคสทดสอบ `CARGO_TARGET_DIR`
+  - `.github/workflows/windows-ci.yml` ติดตั้ง `rust-docs`, รัน `verify-release.ps1`, `test-verify-no-rust.ps1`, `package-preview.ps1` และตรวจสตรีม `--mock-cli` จากไฟล์ที่แตกออกจาก ZIP ด้วย `-IsolatedHost -MockOnly -Binary` โดยคง `permissions: contents: read` และ `persist-credentials: false`
+
+### คำสั่งตรวจสอบแบบ Mock-Only (ไม่เรียกผู้ให้บริการจริง)
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+.\scripts\verify-release.ps1
+.\scripts\test-verify-no-rust.ps1
+.\scripts\package-preview.ps1 -PreviewVersion 0.2.1-preview.0
+.\scripts\verify-no-rust.ps1 -IsolatedHost
+.\scripts\verify-no-rust.ps1 -IsolatedHost -MockOnly -Binary <path-to-extracted-luxion-management.exe>
+```
+
+ชุดตรวจออฟไลน์ผ่าน 41 กรณี และข้าม live smoke 3 กรณี ทดสอบทั้งการปฏิเสธไบนารีเก่า โหมด `-MockOnly` และการเปิดหน้าต่างหลักจากไบนารีที่แตกจาก ZIP บนเครื่องนี้ ไฟล์ทดสอบอยู่ใน [Windows x64 Preview.3](target/preview/0.2.1-preview.3/luxion-management-0.2.1-preview.3-windows-x64.zip)
+
+## ซอร์สหลังแก้ Code Review ของ 0.2.1
+
+1. ใน **แผนงาน → แก้ไขแผน** เลือกสิทธิ์แยกจากผู้รับงาน แผนเก่าที่ไม่มีข้อมูลสิทธิ์เปิดเป็น **อ่านอย่างเดียว** งานเขียนต้องติ๊กยืนยันทุกครั้งก่อนเริ่ม ไฟล์ที่ระบุในแผนเป็นขอบเขตของคำสั่ง ส่วนสิทธิ์เขียนของ Codex ครอบคลุมโฟลเดอร์โปรเจกต์ที่เลือก
+2. บันทึกแผนก่อนสลับโปรเจกต์ เมื่อกลับมา Luxion โหลดแผน สถานะงาน และข้อความแชตที่ยังไม่ส่งกลับมา แผนกับข้อความร่างแยกตามโปรเจกต์และโหมด และคงอยู่หลังปิดแอป
+3. ถ้างานต้นทางรันซ้ำแล้วล้มเหลว งานถัดไปจะถูกล็อกและผลสำเร็จรอบเก่าของงานนั้นจะหายจากตัวเลือกส่งต่อ เมื่อรอบล่าสุดสำเร็จจึงใช้ผลรอบนั้นได้
+4. ก่อนแพ็ก Windows ให้รัน `scripts/verify-release.ps1` เพื่อสร้าง `.exe` และ `build-inputs.json` สคริปต์แพ็กตรวจ Git revision, ไฟล์ใน checkout, target, Rust toolchain และ SHA-256 ของไบนารี ถ้าเปลี่ยนไฟล์ระหว่าง verify กับ package ให้รัน verify ใหม่
+5. ทดสอบ `.exe` ด้วย `scripts/verify-no-rust.ps1 -IsolatedHost` บนเครื่องนี้ หรือระบุ `-Binary` เพื่อทดสอบไฟล์ที่แตกจาก ZIP สคริปต์ตรวจ checksum, สตรีมภาษาไทยของ CLI จำลองทั้งสอง, SQLite แยก และสัญญาณจากเฟรมแรกที่หน้าต่างหลักวาดสำเร็จ
+
+ก่อน Preview.3 มีการจัด ZIP `0.2.1-preview.2` เพื่อทดสอบในเครื่อง
+
 ## รุ่นล่าสุด 0.2.1
 
-ไฟล์แจก Windows x64 อยู่ใน [Public Preview](https://github.com/sawasdichai123/luxion-management/releases/tag/v0.2.1-preview.1) พร้อม checksum และประกาศไลเซนส์ ดูวิธีเริ่มใช้งานใน [README](README.md)
+ดูวิธีเริ่มใช้งานใน [README](README.md) และอ่านประกาศไลเซนส์ใน ZIP ที่ดาวน์โหลดจาก GitHub Releases
 
 เปิด [Luxion Management 0.2.1](target/uat/0.2.1/luxion-management.exe) เพื่อใช้หน้าตาใหม่ที่ Antigravity เสนอ แถบด้านซ้ายใช้เปิดหน้าสนทนา แผนงาน และบัญชีกับโควต้า ส่วนหน้าต่างกว้างดูแผนงานควบคู่กับแชตได้ หน้าต่างแคบสลับมุมมองผ่านแถบเดิม แอปใช้ [โลโก้ Luxion](assets/luxion-logo.png) พื้นหลังโปร่งใสเป็นไอคอนหน้าต่างและเครื่องหมายในแอป
 

@@ -1,15 +1,24 @@
 use crate::domain::Provider;
-use crate::providers::configure_subscription_command;
+use crate::process::ManagedChild;
+use crate::providers::{CODEX_ISOLATION_ARGS, configure_subscription_command};
 use serde_json::{Value, json};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_PROBE_OUTPUT_BYTES: usize = 512 * 1024;
+const CANCELLED_MESSAGE: &str = "ยกเลิกการตรวจบัญชีแล้ว";
+const PROBE_TIMEOUT_MESSAGE: &str = "Antigravity ตรวจบัญชีหรือโควต้าเกินเวลา";
+const PROBE_OVERFLOW_MESSAGE: &str = "ผลตรวจจาก CLI เกินขนาด 512 KiB";
+const PROBE_READ_ERROR_MESSAGE: &str = "อ่านผลตรวจจาก CLI ไม่ได้";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Readiness {
@@ -25,25 +34,50 @@ pub(crate) struct Verified {
     pub(crate) checked: Instant,
 }
 
-pub(crate) fn begin(
-    provider: Provider,
-    codex_billing_confirmed: bool,
-) -> Receiver<Result<Verified, String>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(verify(provider, codex_billing_confirmed));
-    });
-    receiver
+pub(crate) struct CheckHandle {
+    pub(crate) receiver: Receiver<Result<Verified, String>>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
-fn verify(provider: Provider, codex_billing_confirmed: bool) -> Result<Verified, String> {
+impl Drop for CheckHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(crate) fn begin(provider: Provider, codex_billing_confirmed: bool) -> CheckHandle {
+    let (sender, receiver) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || {
+        let _ = sender.send(verify(provider, codex_billing_confirmed, &worker_cancel));
+    });
+    CheckHandle {
+        receiver,
+        cancel,
+        worker: Some(worker),
+    }
+}
+
+fn verify(
+    provider: Provider,
+    codex_billing_confirmed: bool,
+    cancel: &AtomicBool,
+) -> Result<Verified, String> {
     if provider == Provider::Gpt && !codex_billing_confirmed {
         return Err("ตรวจและยืนยันการปิดเติมเครดิตอัตโนมัติของ Codex ก่อน".into());
     }
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED_MESSAGE.into());
+    }
     let executable = executable(provider)?;
     let summary = match provider {
-        Provider::Gpt => verify_codex(&executable)?,
-        Provider::Antigravity => verify_antigravity(&executable)?,
+        Provider::Gpt => verify_codex(&executable, cancel)?,
+        Provider::Antigravity => verify_antigravity(&executable, cancel)?,
     };
     Ok(Verified {
         executable,
@@ -85,29 +119,43 @@ fn executable(provider: Provider) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("ไม่พบไฟล์ {name} ของ CLI ที่ติดตั้งในเครื่อง"))
 }
 
-fn verify_codex(executable: &Path) -> Result<String, String> {
+fn codex_probe_command(executable: &Path) -> Command {
     let mut command = probe_command(executable, Provider::Gpt);
     command
+        .args(CODEX_ISOLATION_ARGS)
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped());
+    command
+}
+
+fn verify_codex(executable: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED_MESSAGE.into());
+    }
+    let command = codex_probe_command(executable);
     let mut probe = Probe::spawn(command)?;
-    let mut input = probe.child.stdin.take().ok_or("เปิด stdin ของ Codex ไม่ได้")?;
+    let mut input = probe
+        .managed
+        .child
+        .stdin
+        .take()
+        .ok_or("เปิด stdin ของ Codex ไม่ได้")?;
     let handshake = json!({"id": 0, "method":"initialize", "params":{
         "clientInfo":{"name":"luxion", "version":env!("CARGO_PKG_VERSION")}
     }});
     send(&mut input, handshake)?;
-    rpc_result(&probe.lines, 0)?;
+    rpc_result(&probe.lines, 0, cancel)?;
     send(&mut input, json!({"method":"initialized"}))?;
     send(
         &mut input,
         json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
     )?;
-    let account = rpc_result(&probe.lines, 1)?;
+    let account = rpc_result(&probe.lines, 1, cancel)?;
     send(
         &mut input,
         json!({"id":2,"method":"account/rateLimits/read"}),
     )?;
-    let limits = rpc_result(&probe.lines, 2)?;
+    let limits = rpc_result(&probe.lines, 2, cancel)?;
     codex_policy(&account, &limits)
 }
 
@@ -162,12 +210,12 @@ fn codex_policy(account: &Value, limits: &Value) -> Result<String, String> {
     ))
 }
 
-fn verify_antigravity(executable: &Path) -> Result<String, String> {
-    let auth = command_output(executable, &["login", "--status"])?;
+fn verify_antigravity(executable: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let auth = command_output(executable, &["login", "--status"], cancel)?;
     if !auth.trim().ends_with("(Google OAuth).") {
         return Err("Antigravity ต้องลงชื่อเข้าใช้ด้วยบัญชี Google OAuth".into());
     }
-    let raw = command_output(executable, &["usage", "--json"])?;
+    let raw = command_output(executable, &["usage", "--json"], cancel)?;
     let data = serde_json::from_str(&raw).map_err(|_| "อ่านข้อมูลโควต้า Antigravity ไม่ได้")?;
     antigravity_policy(&data)
 }
@@ -209,34 +257,70 @@ fn antigravity_policy(data: &Value) -> Result<String, String> {
     ))
 }
 
-fn command_output(executable: &Path, args: &[&str]) -> Result<String, String> {
+fn command_output(executable: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED_MESSAGE.into());
+    }
     let mut command = probe_command(executable, Provider::Antigravity);
     command.args(args).stdin(Stdio::null());
     let mut probe = Probe::spawn(command)?;
-    let deadline = Instant::now() + TIMEOUT;
-    let mut output = String::new();
-    while let Ok(line) = probe
-        .lines
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        output.push_str(&line);
-    }
-    loop {
-        let status = probe
+    collect_command_output(&probe.lines, cancel, TIMEOUT, || {
+        probe
+            .managed
             .child
             .try_wait()
-            .map_err(|_| "อ่านสถานะ Antigravity ไม่ได้")?;
-        if let Some(status) = status {
+            .map_err(|_| "อ่านสถานะ Antigravity ไม่ได้".to_owned())
+    })
+}
+
+fn collect_command_output(
+    lines: &Receiver<ProbeLine>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    mut try_wait: impl FnMut() -> Result<Option<std::process::ExitStatus>, String>,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut output = String::new();
+    let mut disconnected = false;
+    while !disconnected {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PROBE_TIMEOUT_MESSAGE.into());
+        }
+        match lines.recv_timeout(remaining.min(POLL_INTERVAL)) {
+            Ok(ProbeLine::Line(line)) => output.push_str(&line),
+            Ok(ProbeLine::Overflow) => return Err(PROBE_OVERFLOW_MESSAGE.into()),
+            Ok(ProbeLine::IoError) => return Err(PROBE_READ_ERROR_MESSAGE.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Err(PROBE_TIMEOUT_MESSAGE.into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => disconnected = true,
+        }
+    }
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(PROBE_TIMEOUT_MESSAGE.into());
+        }
+        if let Some(status) = try_wait()? {
             return if status.success() {
                 Ok(output)
             } else {
                 Err("Antigravity ตรวจบัญชีหรือโควต้าไม่สำเร็จ".into())
             };
         }
-        if Instant::now() >= deadline {
-            return Err("Antigravity ตรวจบัญชีหรือโควต้าเกินเวลา".into());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PROBE_TIMEOUT_MESSAGE.into());
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -258,15 +342,45 @@ fn send(input: &mut impl Write, message: Value) -> Result<(), String> {
         .map_err(|_| "ส่งคำขอตรวจ Codex ไม่สำเร็จ".into())
 }
 
-fn rpc_result(lines: &Receiver<String>, id: u64) -> Result<Value, String> {
-    let deadline = Instant::now() + TIMEOUT;
+fn rpc_result(lines: &Receiver<ProbeLine>, id: u64, cancel: &AtomicBool) -> Result<Value, String> {
+    rpc_result_with_timeout(lines, id, cancel, TIMEOUT)
+}
+
+fn rpc_result_with_timeout(
+    lines: &Receiver<ProbeLine>,
+    id: u64,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let line = lines
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| "Codex ไม่ตอบกลับการตรวจบัญชีหรือโควต้า")?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Codex ไม่ตอบกลับการตรวจบัญชีหรือโควต้า".into());
+        }
+        let line = match lines.recv_timeout(remaining.min(POLL_INTERVAL)) {
+            Ok(ProbeLine::Line(line)) => line,
+            Ok(ProbeLine::Overflow) => return Err(PROBE_OVERFLOW_MESSAGE.into()),
+            Ok(ProbeLine::IoError) => return Err(PROBE_READ_ERROR_MESSAGE.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Err("Codex ไม่ตอบกลับการตรวจบัญชีหรือโควต้า".into());
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("Codex ไม่ตอบกลับการตรวจบัญชีหรือโควต้า".into());
+            }
+        };
         if let Ok(message) = serde_json::from_str::<Value>(&line)
             && message["id"].as_u64() == Some(id)
         {
+            if message.get("error").is_some_and(|error| !error.is_null()) {
+                return Err("Codex ปฏิเสธคำขอตรวจบัญชีหรือโควต้า".into());
+            }
             return message
                 .get("result")
                 .cloned()
@@ -275,32 +389,76 @@ fn rpc_result(lines: &Receiver<String>, id: u64) -> Result<Value, String> {
     }
 }
 
-struct Probe {
-    child: Child,
-    lines: Receiver<String>,
+enum ProbeLine {
+    Line(String),
+    Overflow,
+    IoError,
 }
 
-impl Probe {
-    fn spawn(mut command: Command) -> Result<Self, String> {
-        let mut child = command.spawn().map_err(|_| "เริ่ม CLI เพื่อตรวจบัญชีไม่ได้")?;
-        let stdout = child.stdout.take().ok_or("เปิด stdout ของ CLI ไม่ได้")?;
-        let (sender, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout.take(512 * 1024)).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line + "\n").is_err() {
+fn spawn_probe_stdout_reader(
+    stdout: impl Read + Send + 'static,
+    sender: mpsc::Sender<ProbeLine>,
+    max_bytes: usize,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout.take(max_bytes as u64 + 1));
+        let mut total = 0usize;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(read) => {
+                    total = total.saturating_add(read);
+                    if total > max_bytes {
+                        let _ = sender.send(ProbeLine::Overflow);
+                        break;
+                    }
+                    match String::from_utf8(std::mem::take(&mut buf)) {
+                        Ok(line) => {
+                            if sender.send(ProbeLine::Line(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = sender.send(ProbeLine::IoError);
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = sender.send(ProbeLine::IoError);
                     break;
                 }
             }
-        });
-        Ok(Self { child, lines })
+        }
+    })
+}
+
+struct Probe {
+    managed: ManagedChild,
+    lines: Receiver<ProbeLine>,
+}
+
+impl Probe {
+    fn spawn(command: Command) -> Result<Self, String> {
+        let mut managed =
+            ManagedChild::spawn(command, true).map_err(|_| "เริ่ม CLI เพื่อตรวจบัญชีไม่ได้")?;
+        let stdout = managed
+            .child
+            .stdout
+            .take()
+            .ok_or("เปิด stdout ของ CLI ไม่ได้")?;
+        let (sender, lines) = mpsc::channel();
+        spawn_probe_stdout_reader(stdout, sender, MAX_PROBE_OUTPUT_BYTES);
+        Ok(Self { managed, lines })
     }
 }
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.managed.stop();
+        let _ = self.managed.child.wait();
     }
 }
 
@@ -336,5 +494,262 @@ mod tests {
         data["command"]["data"]["groups"][0]["buckets"][1]["remaining_fraction"] = json!(0);
         assert!(antigravity_policy(&data).is_err());
         assert!(antigravity_policy(&json!({"status":"SUCCESS","response":"100%"})).is_err());
+    }
+
+    #[test]
+    fn codex_probe_shares_isolation_overrides_without_exec_flags() {
+        use std::ffi::OsStr;
+
+        let command = codex_probe_command(Path::new("codex.exe"));
+        let args: Vec<_> = command.get_args().collect();
+        for pair in [
+            ["-c", r#"forced_login_method="chatgpt""#],
+            ["-c", r#"model_provider="openai""#],
+            ["-c", r#"web_search="disabled""#],
+            ["-c", "mcp_servers={}"],
+            ["-c", "features.fast_mode=false"],
+            ["-c", "features.multi_agent=false"],
+            ["-c", "features.goals=false"],
+            ["-c", "features.hooks=false"],
+        ] {
+            assert!(
+                args.windows(2).any(|window| window == pair),
+                "missing Codex isolation pair: {pair:?}"
+            );
+        }
+        assert_eq!(
+            args.get(args.len() - 2..),
+            Some([OsStr::new("app-server"), OsStr::new("--stdio")].as_slice())
+        );
+        for exec_only in [
+            "exec",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--json",
+            "--color",
+            "--sandbox",
+            "--ask-for-approval",
+            "-",
+        ] {
+            assert!(
+                !args.contains(&OsStr::new(exec_only)),
+                "unexpected exec-only flag in app-server probe: {exec_only}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_probe_terminates_child_and_grandchild() {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = env::var_os("SystemRoot")
+            .or_else(|| env::var_os("WINDIR"))
+            .expect("SystemRoot should be set on Windows");
+        let ps = PathBuf::from(system_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+
+        let mut command = Command::new(&ps);
+        command
+            .env("LUXION_TEST_PS", &ps)
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$g = Start-Process -FilePath $env:LUXION_TEST_PS -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden; [Console]::Out.WriteLine($g.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let probe = Probe::spawn(command).unwrap();
+        let child_pid = probe.managed.child.id();
+        let grandchild_pid: u32 = match probe
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("expected grandchild PID from probe")
+        {
+            ProbeLine::Line(line) => line
+                .trim()
+                .parse()
+                .expect("grandchild PID should be numeric"),
+            ProbeLine::Overflow | ProbeLine::IoError => {
+                panic!("unexpected probe stdout failure while reading grandchild PID")
+            }
+        };
+
+        let is_alive = |pid: u32| -> bool {
+            let script = format!(
+                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+            );
+            let mut check = Command::new(&ps);
+            check
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            check.status().is_ok_and(|status| status.success())
+        };
+
+        assert!(
+            is_alive(child_pid),
+            "probe child should be running before drop"
+        );
+        assert!(
+            is_alive(grandchild_pid),
+            "probe grandchild should be running before drop"
+        );
+
+        drop(probe);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (is_alive(child_pid) || is_alive(grandchild_pid)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let child_alive = is_alive(child_pid);
+        let grandchild_alive = is_alive(grandchild_pid);
+        if child_alive || grandchild_alive {
+            let script = format!(
+                "Stop-Process -Id {child_pid},{grandchild_pid} -Force -ErrorAction SilentlyContinue"
+            );
+            let mut cleanup = Command::new(&ps);
+            cleanup
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = cleanup.status();
+        }
+        assert!(!child_alive, "probe child survived drop");
+        assert!(!grandchild_alive, "probe grandchild survived drop");
+    }
+
+    #[test]
+    fn rpc_result_rejects_error_envelopes_overflow_and_preserves_cancel() {
+        let cancel = AtomicBool::new(false);
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(ProbeLine::Line(
+                r#"{"id":0,"error":{"code":-32000,"message":"denied"},"result":null}"#.into(),
+            ))
+            .unwrap();
+        assert!(rpc_result_with_timeout(&receiver, 0, &cancel, Duration::from_secs(1)).is_err());
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(ProbeLine::Line(
+                r#"{"id":0,"error":{"code":-32000,"message":"denied"},"result":{"ok":true}}"#
+                    .into(),
+            ))
+            .unwrap();
+        assert!(rpc_result_with_timeout(&receiver, 0, &cancel, Duration::from_secs(1)).is_err());
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(ProbeLine::Line(
+                r#"{"id":0,"error":null,"result":{"ok":true}}"#.into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            rpc_result_with_timeout(&receiver, 0, &cancel, Duration::from_secs(1)).unwrap(),
+            json!({"ok": true})
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(ProbeLine::Overflow).unwrap();
+        assert_eq!(
+            rpc_result_with_timeout(&receiver, 0, &cancel, Duration::from_secs(1)).unwrap_err(),
+            PROBE_OVERFLOW_MESSAGE
+        );
+
+        let (_sender, receiver) = mpsc::channel();
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            rpc_result_with_timeout(&receiver, 0, &cancel, Duration::from_secs(1)).unwrap_err(),
+            CANCELLED_MESSAGE
+        );
+    }
+
+    #[test]
+    fn probe_stdout_enforces_512_kib_limit_without_silent_truncation() {
+        use std::io::Cursor;
+
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let cancel = AtomicBool::new(false);
+
+        let (sender, receiver) = mpsc::channel();
+        let exact = vec![b'a'; MAX_PROBE_OUTPUT_BYTES];
+        spawn_probe_stdout_reader(Cursor::new(exact), sender, MAX_PROBE_OUTPUT_BYTES)
+            .join()
+            .unwrap();
+        let ok = collect_command_output(&receiver, &cancel, Duration::from_secs(1), || {
+            Ok(Some(std::process::ExitStatus::from_raw(0)))
+        })
+        .unwrap();
+        assert_eq!(ok.len(), MAX_PROBE_OUTPUT_BYTES);
+
+        let (sender, receiver) = mpsc::channel();
+        let over = vec![b'a'; MAX_PROBE_OUTPUT_BYTES + 1];
+        spawn_probe_stdout_reader(Cursor::new(over), sender, MAX_PROBE_OUTPUT_BYTES)
+            .join()
+            .unwrap();
+        let err = collect_command_output(&receiver, &cancel, Duration::from_secs(1), || {
+            Ok(Some(std::process::ExitStatus::from_raw(0)))
+        })
+        .unwrap_err();
+        assert_eq!(err, PROBE_OVERFLOW_MESSAGE);
+    }
+
+    #[test]
+    fn command_output_reports_timeout_even_when_child_just_exited_and_preserves_cancel() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let cancel = AtomicBool::new(false);
+
+        // Timeout while stdout is still open.
+        let (_sender, receiver) = mpsc::channel::<ProbeLine>();
+        let err = collect_command_output(&receiver, &cancel, Duration::from_millis(25), || {
+            Ok(Some(std::process::ExitStatus::from_raw(0)))
+        })
+        .unwrap_err();
+        assert_eq!(err, PROBE_TIMEOUT_MESSAGE);
+
+        // Timeout after EOF right as the child finishes exiting.
+        let (sender, receiver) = mpsc::channel::<ProbeLine>();
+        sender.send(ProbeLine::Line("partial\n".into())).unwrap();
+        drop(sender);
+        let mut calls = 0u8;
+        let err = collect_command_output(&receiver, &cancel, Duration::from_millis(30), || {
+            calls += 1;
+            if calls == 1 {
+                thread::sleep(Duration::from_millis(40));
+                return Ok(None);
+            }
+            Ok(Some(std::process::ExitStatus::from_raw(0)))
+        })
+        .unwrap_err();
+        assert_eq!(err, PROBE_TIMEOUT_MESSAGE);
+
+        // Cancellation takes precedence before waiting.
+        let (_sender, receiver) = mpsc::channel::<ProbeLine>();
+        cancel.store(true, Ordering::Release);
+        let err = collect_command_output(&receiver, &cancel, Duration::from_secs(1), || {
+            Ok(Some(std::process::ExitStatus::from_raw(0)))
+        })
+        .unwrap_err();
+        assert_eq!(err, CANCELLED_MESSAGE);
     }
 }

@@ -28,6 +28,48 @@ jobs:
       - name: Check formatting, lint, test, and build Windows release
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           rustup show
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup component add rust-docs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\verify-release.ps1
+          & .\scripts\test-verify-no-rust.ps1
+      - name: Package preview archive and verify packaged mock CLI streams
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $metadataJson = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata is unavailable.' }
+          $metadata = $metadataJson | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object { $_.name -eq 'luxion-management' }
+          $previewVersion = "$($package.version)-preview.0"
+          $packaged = & .\scripts\package-preview.ps1 -PreviewVersion $previewVersion
+          $zipName = [IO.Path]::GetFileName($packaged.Archive)
+          $sumLines = @(Get-Content -LiteralPath $packaged.Checksum | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
+          if ($sumLines.Count -ne 1 -or
+              $sumLines[0] -notmatch '^(?<hash>[0-9a-fA-F]{64}) [ *](?<name>.+)$' -or
+              $Matches['name'] -cne $zipName -or
+              $Matches['hash'].ToLowerInvariant() -cne $packaged.SHA256) {
+              throw 'Preview archive checksum verification failed.'
+          }
+          $tempBase = (Resolve-Path -LiteralPath $env:TEMP).Path.TrimEnd('\')
+          $extractDir = Join-Path $tempBase ('luxion-ci-preview-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $extractDir | Out-Null
+          $resolvedExtract = (Resolve-Path -LiteralPath $extractDir).Path
+          if (!$resolvedExtract.StartsWith($tempBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Preview extraction directory is outside TEMP.'
+          }
+          try {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              [IO.Compression.ZipFile]::ExtractToDirectory($packaged.Archive, $resolvedExtract)
+              $packagedExe = Join-Path $resolvedExtract 'luxion-management.exe'
+              & .\scripts\verify-no-rust.ps1 -IsolatedHost -MockOnly -Binary $packagedExe
+          }
+          finally {
+              if ((Test-Path -LiteralPath $resolvedExtract -PathType Container) -and
+                  $resolvedExtract.StartsWith($tempBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                  Remove-Item -LiteralPath $resolvedExtract -Recurse -Force
+              }
+          }

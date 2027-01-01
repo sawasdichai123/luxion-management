@@ -1,10 +1,10 @@
 use crate::{
     app::Coordinator,
-    domain::{AccessMode, Plan, Provider, RunKind, RunStatus},
+    domain::{AccessMode, Handoff, Plan, Provider, RunKind, RunStatus},
     readiness::Readiness,
 };
 use eframe::egui::{self, Align, FontData, FontDefinitions, FontFamily, Layout, Margin, RichText};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 mod theme;
 use theme::{AMBER, BLUE, CANVAS, INPUT, LIME, LINE, MUTED, RAIL, RED, SURFACE};
@@ -24,18 +24,27 @@ pub struct DesktopApp {
     view: View,
     provider: Provider,
     access: AccessMode,
-    prompt: String,
-    other_mode_prompt: String,
     plan_draft: Option<Plan>,
     handoff_task: Option<String>,
     handoff_run: Option<u64>,
     handoff_content: String,
+    write_confirmed: bool,
     logo: Option<egui::TextureHandle>,
     show_quota: bool,
+    startup_smoke: Option<StartupSmoke>,
+}
+
+struct StartupSmoke {
+    marker: PathBuf,
+    capture_requested: bool,
 }
 
 impl DesktopApp {
-    pub fn new(coordinator: Coordinator, cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        coordinator: Coordinator,
+        cc: &eframe::CreationContext<'_>,
+        startup_marker: Option<PathBuf>,
+    ) -> Self {
         configure_fonts(&cc.egui_ctx);
         theme::configure(&cc.egui_ctx);
         let logo = app_icon().map(|icon| {
@@ -53,14 +62,40 @@ impl DesktopApp {
             view: View::Chat,
             provider: Provider::Gpt,
             access: AccessMode::ReadOnly,
-            prompt: String::new(),
-            other_mode_prompt: String::new(),
             plan_draft: None,
             handoff_task: None,
             handoff_run: None,
             handoff_content: String::new(),
+            write_confirmed: false,
             logo,
             show_quota: false,
+            startup_smoke: startup_marker.map(|marker| StartupSmoke {
+                marker,
+                capture_requested: false,
+            }),
+        }
+    }
+
+    fn check_first_frame(&mut self, ctx: &egui::Context) {
+        let Some(smoke) = &mut self.startup_smoke else {
+            return;
+        };
+        if !smoke.capture_requested {
+            smoke.capture_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, egui::Event::Screenshot { viewport_id, image, .. }
+                    if *viewport_id == egui::ViewportId::ROOT && !image.pixels.is_empty())
+            })
+        }) {
+            if let Err(error) = std::fs::write(&smoke.marker, "desktop-frame-rendered\n") {
+                eprintln!("Could not write desktop smoke result: {error}");
+            }
+            self.startup_smoke = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -78,6 +113,7 @@ impl DesktopApp {
         self.handoff_task = None;
         self.handoff_run = None;
         self.handoff_content.clear();
+        self.write_confirmed = false;
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
@@ -136,8 +172,10 @@ impl DesktopApp {
             picker = picker.set_directory(workspace);
         }
         if let Some(workspace) = picker.pick_folder() {
+            let previous = self.coordinator.state.workspace.clone();
             let result = self.coordinator.set_workspace(workspace);
-            if self.report(result) {
+            if self.report(result) && previous != self.coordinator.state.workspace {
+                self.access = AccessMode::ReadOnly;
                 self.plan_draft = None;
                 self.clear_handoff();
             }
@@ -146,19 +184,14 @@ impl DesktopApp {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let live = self.coordinator.live_enabled();
-        let path = self.coordinator.state.workspace.as_deref();
-        let project = path
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned());
-        let full_path = path.map(|path| path.display().to_string());
+        let (name, full_path) = workspace_title(self.coordinator.state.workspace.as_deref());
         ui.horizontal_wrapped(|ui| {
-            let name = project.as_deref().unwrap_or("ยังไม่ได้เลือกโปรเจกต์");
-            let title = egui::Label::new(RichText::new(name).size(20.0).strong()).truncate();
+            let title = egui::Label::new(RichText::new(&name).size(20.0).strong()).truncate();
             ui.add_sized(
                 [ui.available_width().clamp(112.0, 350.0) * 0.75, 32.0],
                 title,
             )
-            .on_hover_text(full_path.as_deref().unwrap_or(name));
+            .on_hover_text(full_path.as_deref().unwrap_or(name.as_str()));
             if live {
                 theme::tag(ui, "โหมดจริง · ใช้โควต้า", RED);
             } else {
@@ -175,7 +208,7 @@ impl DesktopApp {
             {
                 let result = self.coordinator.set_live_enabled(!live);
                 if self.report(result) {
-                    std::mem::swap(&mut self.prompt, &mut self.other_mode_prompt);
+                    self.access = AccessMode::ReadOnly;
                     self.plan_draft = None;
                     self.clear_handoff();
                 }
@@ -193,27 +226,29 @@ impl DesktopApp {
     }
 
     fn composer(&mut self, ui: &mut egui::Ui) {
-        ui.add(
-            egui::TextEdit::multiline(&mut self.prompt)
+        let has_workspace = self.coordinator.state.workspace.is_some();
+        let mut prompt = self.coordinator.prompt().to_owned();
+        let response = ui.add_enabled(
+            has_workspace,
+            egui::TextEdit::multiline(&mut prompt)
+                .id_salt((
+                    &self.coordinator.state.workspace,
+                    self.coordinator.live_enabled(),
+                ))
                 .hint_text("พิมพ์ข้อความหรืออธิบายงานที่ต้องการแบ่ง")
                 .desired_width(f32::INFINITY)
                 .desired_rows(3),
         );
+        if response.changed() {
+            self.coordinator.set_prompt(prompt);
+            ui.ctx().request_repaint();
+        }
         let can_send = !self.coordinator.is_running()
-            && self.coordinator.state.workspace.is_some()
-            && !self.prompt.trim().is_empty();
+            && has_workspace
+            && !self.coordinator.prompt().trim().is_empty();
         ui.horizontal_wrapped(|ui| {
             provider_picker(ui, "prompt_provider", &mut self.provider);
-            egui::ComboBox::from_id_salt("prompt_access")
-                .selected_text(access_label(&self.access))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.access, AccessMode::ReadOnly, "อ่านอย่างเดียว");
-                    ui.selectable_value(
-                        &mut self.access,
-                        AccessMode::WorkspaceWrite,
-                        "แก้ไขในโปรเจกต์",
-                    );
-                });
+            access_picker(ui, "prompt_access", &mut self.access);
             let live = self.coordinator.live_enabled();
             let send = if live {
                 "ส่งจริง"
@@ -230,11 +265,13 @@ impl DesktopApp {
                 .add_enabled(submit_enabled, theme::primary(send, submit_enabled))
                 .clicked()
             {
-                let result =
-                    self.coordinator
-                        .submit(self.provider, self.access, self.prompt.clone());
+                let result = self.coordinator.submit(
+                    self.provider,
+                    self.access,
+                    self.coordinator.prompt().to_owned(),
+                );
                 if self.report(result) {
-                    self.prompt.clear();
+                    self.coordinator.set_prompt(String::new());
                 }
             }
             let planning_enabled =
@@ -246,9 +283,9 @@ impl DesktopApp {
             {
                 let result = self
                     .coordinator
-                    .propose_plan(self.provider, self.prompt.clone());
+                    .propose_plan(self.provider, self.coordinator.prompt().to_owned());
                 if self.report(result) {
-                    self.prompt.clear();
+                    self.coordinator.set_prompt(String::new());
                     self.plan_draft = None;
                     self.clear_handoff();
                     if !wide_layout(ui.ctx()) {
@@ -471,13 +508,19 @@ impl DesktopApp {
     }
 
     fn plan(&mut self, ui: &mut egui::Ui) {
+        let completed: HashSet<String> = self
+            .coordinator
+            .effective_task_runs()
+            .into_keys()
+            .map(str::to_owned)
+            .collect();
         ui.horizontal_wrapped(|ui| {
             ui.heading("แผนงาน");
             if let Some(plan) = &self.coordinator.state.plan {
                 let done = plan
                     .tasks
                     .iter()
-                    .filter(|task| self.task_succeeded(&task.id))
+                    .filter(|task| completed.contains(&task.id))
                     .count();
                 theme::tag(ui, &format!("{done}/{} เสร็จ", plan.tasks.len()), LIME);
             }
@@ -489,7 +532,7 @@ impl DesktopApp {
                 if self.plan_draft.is_some() {
                     self.edit_plan(ui);
                 } else if let Some(plan) = self.coordinator.state.plan.clone() {
-                    self.review_plan(ui, plan);
+                    self.review_plan(ui, plan, &completed);
                 } else {
                     theme::card(SURFACE).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -519,6 +562,7 @@ impl DesktopApp {
                     ui.label("ชื่องาน");
                     ui.text_edit_singleline(&mut task.title);
                     provider_picker(ui, "task_picker", &mut task.provider);
+                    access_picker(ui, "task_access", &mut task.access);
                     ui.label("ขอบเขตไฟล์หรือโฟลเดอร์ (หนึ่งรายการต่อบรรทัด)");
                     edit_list(ui, &mut task.scope);
                     ui.label("รหัสงานที่ต้องเสร็จก่อน (หนึ่งรายการต่อบรรทัด)");
@@ -528,9 +572,12 @@ impl DesktopApp {
                 });
             });
         }
+        let can_save = !self.coordinator.is_running();
         let (save, cancel) = ui
             .horizontal(|ui| {
-                let save = ui.add(theme::primary("บันทึกแผน", true)).clicked();
+                let save = ui
+                    .add_enabled(can_save, theme::primary("บันทึกแผน", can_save))
+                    .clicked();
                 let cancel = ui.button("ยกเลิกการแก้ไข").clicked();
                 (save, cancel)
             })
@@ -551,7 +598,7 @@ impl DesktopApp {
         }
     }
 
-    fn review_plan(&mut self, ui: &mut egui::Ui, plan: Plan) {
+    fn review_plan(&mut self, ui: &mut egui::Ui, plan: Plan, completed: &HashSet<String>) {
         let running = self.coordinator.is_running();
         if ui
             .add_enabled(!running, egui::Button::new("แก้ไขแผน"))
@@ -564,11 +611,11 @@ impl DesktopApp {
             let waiting: Vec<_> = task
                 .depends_on
                 .iter()
-                .filter(|dependency| !self.task_succeeded(dependency))
+                .filter(|dependency| !completed.contains(dependency.as_str()))
                 .map(String::as_str)
                 .collect();
             let ready = waiting.is_empty();
-            let access = self.coordinator.task_access(task.provider);
+            let access = task.access;
             ui.push_id(&task.id, |ui| {
                 theme::card(SURFACE).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -581,7 +628,7 @@ impl DesktopApp {
                         theme::tag(ui, provider_label(&task.provider), color);
                         if !ready {
                             theme::tag(ui, "รอขั้นก่อนหน้า", AMBER);
-                        } else if self.task_succeeded(&task.id) {
+                        } else if completed.contains(&task.id) {
                             theme::tag(ui, "เสร็จแล้ว", LIME);
                         } else {
                             theme::tag(ui, "พร้อมเริ่ม", BLUE);
@@ -590,7 +637,7 @@ impl DesktopApp {
                     ui.label(RichText::new(&task.title).size(17.0).strong());
                     ui.label(RichText::new(access_label(&access)).small().color(MUTED));
                     ui.label(
-                        RichText::new(format!("ขอบเขต · {}", task.scope.join(", ")))
+                        RichText::new(format!("ไฟล์ที่ระบุในคำสั่ง · {}", task.scope.join(", ")))
                             .small()
                             .color(MUTED),
                     );
@@ -603,9 +650,15 @@ impl DesktopApp {
                     }
                     ui.label(format!("เสร็จเมื่อ {}", task.done_when));
                     if self.handoff_task.as_deref() == Some(&task.id) {
-                        self.live_readiness(ui, task.provider);
+                        if self.coordinator.live_enabled()
+                            && !crate::providers::live_access_supported(task.provider, access)
+                        {
+                            ui.colored_label(AMBER, "ผู้รับงานนี้ไม่รองรับสิทธิ์ที่เลือกในโหมดจริง กรุณาแก้แผน");
+                        } else {
+                            self.live_readiness(ui, task.provider);
+                        }
                         let allowed = self.run_allowed(task.provider, access);
-                        self.handoff(ui, &task.id, ready && allowed);
+                        self.handoff(ui, &task.id, access, ready && allowed);
                     } else if ui
                         .add_enabled(!running && ready, egui::Button::new("ตรวจข้อมูลก่อนเริ่ม"))
                         .clicked()
@@ -619,36 +672,10 @@ impl DesktopApp {
         }
     }
 
-    fn task_succeeded(&self, task_id: &str) -> bool {
-        let state = &self.coordinator.state;
-        state.runs.iter().any(|run| {
-            Some(&run.request.workspace) == state.workspace.as_ref()
-                && run.live == self.coordinator.live_enabled()
-                && run.request.id >= state.plan_revision_run_id
-                && run.task_id.as_deref() == Some(task_id)
-                && run
-                    .result
-                    .as_ref()
-                    .is_some_and(|result| result.status == RunStatus::Succeeded)
-        })
-    }
-
-    fn handoff(&mut self, ui: &mut egui::Ui, task_id: &str, task_ready: bool) {
+    fn handoff(&mut self, ui: &mut egui::Ui, task_id: &str, access: AccessMode, task_ready: bool) {
         let candidates: Vec<_> = self
             .coordinator
-            .state
-            .runs
-            .iter()
-            .filter(|run| {
-                Some(&run.request.workspace) == self.coordinator.state.workspace.as_ref()
-                    && run.live == self.coordinator.live_enabled()
-                    && run
-                        .result
-                        .as_ref()
-                        .is_some_and(|result| result.status == RunStatus::Succeeded)
-                    && !run.output.trim().is_empty()
-                    && !matches!(run.request.kind, RunKind::Plan)
-            })
+            .handoff_sources()
             .map(|run| {
                 (
                     run.request.id,
@@ -696,19 +723,32 @@ impl DesktopApp {
         if !valid_handoff {
             ui.label("ข้อความที่แนบต้องเป็นช่วงข้อความต่อเนื่องจากผลที่เลือก");
         }
+        if access == AccessMode::WorkspaceWrite {
+            ui.checkbox(
+                &mut self.write_confirmed,
+                "อนุญาตให้รอบนี้แก้ไขไฟล์ได้ทั้งโฟลเดอร์โปรเจกต์",
+            );
+        }
         let confirm = if self.coordinator.live_enabled() {
             "ยืนยันรันงานจริง"
         } else {
             "ยืนยันเริ่มงาน"
         };
         ui.horizontal(|ui| {
-            let enabled = task_ready && valid_handoff && !self.coordinator.is_running();
+            let enabled = task_ready
+                && valid_handoff
+                && (access == AccessMode::ReadOnly || self.write_confirmed)
+                && !self.coordinator.is_running();
             if ui
                 .add_enabled(enabled, theme::primary(confirm, enabled))
                 .clicked()
             {
-                let handoff = self.handoff_run.map(|_| self.handoff_content.clone());
-                let result = self.coordinator.start_task(task_id, handoff);
+                let handoff = self.handoff_run.map(|run_id| Handoff {
+                    run_id,
+                    text: self.handoff_content.clone(),
+                });
+                self.write_confirmed = false;
+                let result = self.coordinator.start_task(task_id, access, handoff);
                 if self.report(result) {
                     self.clear_handoff();
                     self.view = View::Chat;
@@ -729,6 +769,15 @@ impl eframe::App for DesktopApp {
             .any(|provider| matches!(self.coordinator.live_status(*provider), Readiness::Checking));
         if self.coordinator.is_running() || checking {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(delay) = [
+            self.coordinator.next_flush_in(),
+            self.coordinator.next_readiness_expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            ctx.request_repaint_after(delay);
         }
 
         let wide = wide_layout(ctx);
@@ -768,18 +817,43 @@ impl eframe::App for DesktopApp {
         if self.show_quota {
             self.quota_dialog(ctx);
         }
+        self.check_first_frame(ctx);
     }
+}
+
+fn workspace_title(path: Option<&std::path::Path>) -> (String, Option<String>) {
+    let Some(path) = path else {
+        return ("ยังไม่ได้เลือกโปรเจกต์".to_owned(), None);
+    };
+    let full_path = path.display().to_string();
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| full_path.clone());
+    (title, Some(full_path))
 }
 
 fn wide_layout(ctx: &egui::Context) -> bool {
     ctx.screen_rect().width() >= 1050.0
 }
 
+fn windows_fonts_dir(
+    windir: Option<std::ffi::OsString>,
+    system_root: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    windir
+        .filter(|value| !value.is_empty())
+        .or_else(|| system_root.filter(|value| !value.is_empty()))
+        .map(|root| PathBuf::from(root).join("Fonts"))
+}
+
 fn configure_fonts(ctx: &egui::Context) {
-    let Some(windows) = std::env::var_os("WINDIR").map(PathBuf::from) else {
+    let Some(fonts_dir) =
+        windows_fonts_dir(std::env::var_os("WINDIR"), std::env::var_os("SystemRoot"))
+    else {
         return;
     };
-    let fonts_dir = windows.join("Fonts");
     let Some(data) = ["LeelawUI.ttf", "leelawad.ttf", "tahoma.ttf"]
         .iter()
         .find_map(|font| std::fs::read(fonts_dir.join(font)).ok())
@@ -846,6 +920,16 @@ fn provider_label(provider: &Provider) -> &'static str {
     }
 }
 
+fn access_picker(ui: &mut egui::Ui, id: &'static str, access: &mut AccessMode) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(access_label(access))
+        .show_ui(ui, |ui| {
+            for option in [AccessMode::ReadOnly, AccessMode::WorkspaceWrite] {
+                ui.selectable_value(access, option, access_label(&option));
+            }
+        });
+}
+
 fn access_label(access: &AccessMode) -> &'static str {
     match access {
         AccessMode::ReadOnly => "อ่านอย่างเดียว",
@@ -871,5 +955,49 @@ fn status_label(status: &RunStatus) -> &'static str {
         RunStatus::AuthRequired => "ต้องยืนยันบัญชี",
         RunStatus::NetworkError => "เครือข่ายขัดข้อง",
         RunStatus::Interrupted => "งานขาดตอน",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn font_directory_prefers_windir_and_falls_back_to_system_root() {
+        assert_eq!(
+            windows_fonts_dir(
+                Some(OsString::from(r"C:\CustomWin")),
+                Some(OsString::from(r"C:\Windows")),
+            ),
+            Some(PathBuf::from(r"C:\CustomWin").join("Fonts"))
+        );
+        assert_eq!(
+            windows_fonts_dir(None, Some(OsString::from(r"C:\Windows"))),
+            Some(PathBuf::from(r"C:\Windows").join("Fonts"))
+        );
+        assert_eq!(
+            windows_fonts_dir(Some(OsString::new()), Some(OsString::from(r"C:\Windows"))),
+            Some(PathBuf::from(r"C:\Windows").join("Fonts"))
+        );
+        assert_eq!(windows_fonts_dir(None, Some(OsString::new())), None);
+        assert_eq!(windows_fonts_dir(None, None), None);
+    }
+
+    #[test]
+    fn workspace_title_falls_back_to_full_path_for_drive_roots() {
+        assert_eq!(
+            workspace_title(None),
+            ("ยังไม่ได้เลือกโปรเจกต์".to_owned(), None)
+        );
+        let root = std::path::Path::new(r"\\?\C:\");
+        let (title, full) = workspace_title(Some(root));
+        assert_eq!(title, full.clone().unwrap());
+        assert_eq!(title, r"\\?\C:\");
+
+        let nested = std::path::Path::new("project-folder");
+        let (title, full) = workspace_title(Some(nested));
+        assert_eq!(title, "project-folder");
+        assert_eq!(full.as_deref(), Some("project-folder"));
     }
 }

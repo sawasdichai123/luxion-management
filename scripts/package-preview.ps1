@@ -6,6 +6,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'release-inputs.ps1')
 
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 try {
@@ -21,9 +22,21 @@ try {
     $binaryName = 'luxion-management.exe'
     $verifiedDirectory = Join-Path $metadata.target_directory "uat/$($package.version)"
     $binary = Join-Path $verifiedDirectory $binaryName
+    $manifestPath = Join-Path $verifiedDirectory 'build-inputs.json'
+    if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw 'The build manifest is missing. Run verify-release.ps1 before packaging.'
+    }
+    $verified = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    $inputs = Get-LuxionReleaseInputs
+    $rustVersion = rustc -vV
+    if ($LASTEXITCODE -ne 0) { throw 'The Rust toolchain version is unavailable.' }
+    if ($verified.Version -ne $package.version -or $verified.Target -ne $targetTriple -or
+        $verified.Revision -ne $inputs.Revision -or $verified.Snapshot -ne $inputs.Snapshot -or
+        $verified.Toolchain -ne ($rustVersion -join "`n")) {
+        throw 'The verified executable was built from different release inputs. Run verify-release.ps1 again.'
+    }
     $binarySum = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-    $expectedSum = (Get-Content -Raw -LiteralPath (Join-Path $verifiedDirectory 'SHA256SUMS.txt')).Trim().Split(' ')[0]
-    if ($binarySum -ne $expectedSum) { throw 'Run verify-release.ps1 to produce a checked executable first.' }
+    if ($binarySum -ne $verified.SHA256) { throw 'Run verify-release.ps1 to produce a checked executable first.' }
 
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($binary))
     try {
@@ -44,7 +57,12 @@ try {
     }
 
     try {
-        Copy-Item -LiteralPath $binary, (Join-Path $verifiedDirectory 'SHA256SUMS.txt'), 'README.md', 'LICENSE', 'SECURITY.md' -Destination $stageRoot
+        Copy-Item -LiteralPath $binary, 'README.md', 'LICENSE', 'SECURITY.md' -Destination $stageRoot
+        $stagedBinary = Join-Path $stageRoot $binaryName
+        if ((Get-FileHash -LiteralPath $stagedBinary -Algorithm SHA256).Hash -ne $binarySum) {
+            throw 'The verified executable changed while packaging. Run verify-release.ps1 again.'
+        }
+        Set-Content -LiteralPath (Join-Path $stageRoot 'SHA256SUMS.txt') -Value "$binarySum  $binaryName" -Encoding ASCII
         $assets = New-Item -ItemType Directory -Path (Join-Path $stageRoot 'assets')
         Copy-Item -LiteralPath 'assets/LOGO-LICENSE.md' -Destination $assets.FullName
 
@@ -103,12 +121,31 @@ try {
         $rustSysroot = rustc --print sysroot
         if ($LASTEXITCODE -ne 0) { throw 'Rust standard-library notices are unavailable.' }
         $rustDocs = Join-Path $rustSysroot 'share/doc/rust'
+        $rustCopyright = Join-Path $rustDocs 'COPYRIGHT-library.html'
+        $rustLicenses = Join-Path $rustDocs 'licenses'
+        if (!(Test-Path -LiteralPath $rustCopyright -PathType Leaf) -or !(Test-Path -LiteralPath $rustLicenses -PathType Container)) {
+            throw 'Rust standard-library notices are missing. Install the rust-docs component for the active toolchain.'
+        }
         $rustNotices = New-Item -ItemType Directory -Path (Join-Path $notices.FullName 'rust')
-        Copy-Item -LiteralPath (Join-Path $rustDocs 'COPYRIGHT-library.html'), (Join-Path $rustDocs 'licenses') -Destination $rustNotices.FullName -Recurse
+        Copy-Item -LiteralPath $rustCopyright, $rustLicenses -Destination $rustNotices.FullName -Recurse
+
+        $current = Get-LuxionReleaseInputs
+        if ($inputs.Revision -ne $current.Revision -or $inputs.Snapshot -ne $current.Snapshot) {
+            throw 'Release inputs changed during packaging. Run verify-release.ps1 again.'
+        }
 
         $zipName = "luxion-management-$PreviewVersion-windows-x64.zip"
         $zipPath = Join-Path $previewDir.FullName $zipName
-        Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+        if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageRoot,
+            $zipPath,
+            [IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
         $zipSum = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $sumsPath = Join-Path $previewDir.FullName 'SHA256SUMS.txt'
         Set-Content -LiteralPath $sumsPath -Value "$zipSum  $zipName" -Encoding ascii

@@ -5,22 +5,26 @@ use std::{env, fs, path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mock-cli")) {
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--mock-cli")) {
         return providers::run_mock_cli(args);
     }
-    if let Err(error) = launch() {
+    let smoke_test = mode.as_deref() == Some(std::ffi::OsStr::new("--smoke-test"));
+    if let Err(error) = launch(smoke_test) {
         eprintln!("{error}");
-        rfd::MessageDialog::new()
-            .set_title("Luxion Management")
-            .set_level(rfd::MessageLevel::Error)
-            .set_description(&error)
-            .show();
+        if !smoke_test {
+            rfd::MessageDialog::new()
+                .set_title("Luxion Management")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(&error)
+                .show();
+        }
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-fn launch() -> Result<(), String> {
+fn launch(smoke_test: bool) -> Result<(), String> {
     let local_data = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| env::var_os("XDG_DATA_HOME").map(PathBuf::from))
@@ -37,6 +41,17 @@ fn launch() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     lock.try_lock()
         .map_err(|error| format!("เปิดฐานข้อมูล Luxion แบบใช้แอปเดียวไม่ได้ ({error})"))?;
+    let startup_marker = if smoke_test {
+        let marker = local_data.join("desktop-ready");
+        if let Err(error) = fs::remove_file(&marker)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("ล้างไฟล์สถานะ smoke test เดิมไม่ได้ ({error})"));
+        }
+        Some(marker)
+    } else {
+        None
+    };
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let coordinator = Coordinator::open(&local_data.join("history.sqlite3"), executable)?;
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -52,7 +67,13 @@ fn launch() -> Result<(), String> {
     eframe::run_native(
         "Luxion Management",
         options,
-        Box::new(|context| Ok(Box::new(DesktopApp::new(coordinator, context)))),
+        Box::new(|context| {
+            Ok(Box::new(DesktopApp::new(
+                coordinator,
+                context,
+                startup_marker,
+            )))
+        }),
     )
     .map_err(|error| error.to_string())
 }

@@ -1,5 +1,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'release-inputs.ps1')
 
 function Invoke-Cargo {
     & cargo @args
@@ -24,6 +25,7 @@ try {
         throw 'A Windows Rust toolchain is required to verify the Windows release.'
     }
 
+    $inputs = Get-LuxionReleaseInputs
     Invoke-Cargo fmt --check
     Invoke-Cargo clippy --locked --all-targets '--' '-D' warnings
     Invoke-Cargo test --locked
@@ -34,12 +36,24 @@ try {
     $sourceDirectory = Join-Path (Join-Path $metadata.target_directory $targetTriple) 'release'
     $packageDirectory = Join-Path (Join-Path $metadata.target_directory 'uat') $package.version
     New-Item -ItemType Directory -Path $packageDirectory -Force | Out-Null
+    $current = Get-LuxionReleaseInputs
+    if ($inputs.Revision -ne $current.Revision -or $inputs.Snapshot -ne $current.Snapshot) {
+        throw 'Release inputs changed during verification. Run verify-release.ps1 again.'
+    }
 
     $binaryName = 'luxion-management.exe'
     $binaryPath = Join-Path $packageDirectory $binaryName
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $binaryName) -Destination $binaryPath
     $hash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath (Join-Path $packageDirectory 'SHA256SUMS.txt') -Value "$hash  $binaryName" -Encoding ASCII
+    [pscustomobject]@{
+        Version = $package.version
+        Target = $targetTriple
+        Revision = $inputs.Revision
+        Snapshot = $inputs.Snapshot
+        Toolchain = $rustVersion -join "`n"
+        SHA256 = $hash
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageDirectory 'build-inputs.json') -Encoding UTF8
 
     [pscustomobject]@{
         Binary = $binaryPath
