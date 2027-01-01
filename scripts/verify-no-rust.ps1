@@ -119,9 +119,15 @@ if ($verifyManifest) {
     Assert-ReleaseInputs -RepoRoot $repoRoot -BinaryDir $binaryDir -ExpectedVersion $expectedVersion -ActualHash $actualHash
 }
 
-$tempRoot = (Resolve-Path -LiteralPath $env:TEMP).Path.TrimEnd('\')
-$scratch = New-Item -ItemType Directory -Path (Join-Path $tempRoot ('luxion-uat-' + [guid]::NewGuid()))
-if (!(($scratch.FullName).StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase))) {
+$tempRoot = Get-Item -LiteralPath $env:TEMP -Force
+$scratch = New-Item -ItemType Directory -Path (Join-Path $tempRoot.FullName ('luxion-uat-' + [guid]::NewGuid()))
+function Test-SmokeDirectory($directory) {
+    $directory.PSIsContainer -and $null -ne $directory.Parent -and
+        !($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        [string]::Equals($directory.Parent.FullName, $tempRoot.FullName, [StringComparison]::OrdinalIgnoreCase)
+}
+
+if (!(Test-SmokeDirectory $scratch)) {
     throw 'The test directory is outside the expected temporary folder.'
 }
 
@@ -205,5 +211,8 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+    $current = Get-Item -LiteralPath $scratch.FullName -Force -ErrorAction SilentlyContinue
+    if ($current -and (Test-SmokeDirectory $current)) {
+        Remove-Item -LiteralPath $current.FullName -Recurse -Force
+    }
 }

@@ -6,6 +6,7 @@
 
 - รวมการแก้จาก AGY Full Review ทั้ง 12 ข้อในชุด Windows x64 พร้อม ZIP, ไฟล์ SHA-256 และประกาศไลเซนส์ [GitHub Release และหลักฐาน CI](https://github.com/sawasdichai123/luxion-management/releases/tag/v0.2.1-preview.3)
 - เกณฑ์เผยแพร่คือ Windows CI ของ commit ที่ติด tag ต้องผ่านการตรวจ Rust, ชุดทดสอบจำลอง, การแพ็ก ZIP และการรัน CLI จำลองทั้งสองจากไฟล์ที่แตกจาก ZIP จากนั้นตรวจ SHA-256 ของไฟล์แจกและตรวจการเปิดหน้าต่างบนเครื่อง Windows ที่ใช้ทำ UAT
+- Windows CI รอบแรกผ่านเทส Rust 41 กรณีและ build Release แต่หยุดที่การตรวจพาธชั่วคราวของสคริปต์ PowerShell จึงปรับให้ใช้ `RUNNER_TEMP` และตรวจ directory parent กับ reparse point ก่อนลบไฟล์ชั่วคราว [ผล CI รอบแรก](https://github.com/sawasdichai123/luxion-management/actions/runs/53122911741)
 
 ## 2027-01-01 — แก้ทั้ง 12 ข้อจาก AGY Full Review
 

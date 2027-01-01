@@ -21,6 +21,8 @@ jobs:
     env:
       LUXION_LIVE_SMOKE: "0"
       LUXION_CODEX_BILLING_CHECKED: "0"
+      TEMP: ${{ runner.temp }}
+      TMP: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,8 +35,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup component add rust-docs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\scripts\verify-release.ps1
           & .\scripts\test-verify-no-rust.ps1
+          & .\scripts\verify-release.ps1
       - name: Package preview archive and verify packaged mock CLI streams
         shell: pwsh
         run: |
@@ -54,22 +56,25 @@ jobs:
               $Matches['hash'].ToLowerInvariant() -cne $packaged.SHA256) {
               throw 'Preview archive checksum verification failed.'
           }
-          $tempBase = (Resolve-Path -LiteralPath $env:TEMP).Path.TrimEnd('\')
-          $extractDir = Join-Path $tempBase ('luxion-ci-preview-' + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $extractDir | Out-Null
-          $resolvedExtract = (Resolve-Path -LiteralPath $extractDir).Path
-          if (!$resolvedExtract.StartsWith($tempBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
+          $tempBase = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
+          $extractDir = New-Item -ItemType Directory -Path (Join-Path $tempBase.FullName ('luxion-ci-preview-' + [guid]::NewGuid().ToString('N')))
+          function Test-PreviewDirectory($directory) {
+              $directory.PSIsContainer -and $null -ne $directory.Parent -and
+                  !($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                  [string]::Equals($directory.Parent.FullName, $tempBase.FullName, [StringComparison]::OrdinalIgnoreCase)
+          }
+          if (!(Test-PreviewDirectory $extractDir)) {
               throw 'Preview extraction directory is outside TEMP.'
           }
           try {
               Add-Type -AssemblyName System.IO.Compression.FileSystem
-              [IO.Compression.ZipFile]::ExtractToDirectory($packaged.Archive, $resolvedExtract)
-              $packagedExe = Join-Path $resolvedExtract 'luxion-management.exe'
+              [IO.Compression.ZipFile]::ExtractToDirectory($packaged.Archive, $extractDir.FullName)
+              $packagedExe = Join-Path $extractDir.FullName 'luxion-management.exe'
               & .\scripts\verify-no-rust.ps1 -IsolatedHost -MockOnly -Binary $packagedExe
           }
           finally {
-              if ((Test-Path -LiteralPath $resolvedExtract -PathType Container) -and
-                  $resolvedExtract.StartsWith($tempBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                  Remove-Item -LiteralPath $resolvedExtract -Recurse -Force
+              $current = Get-Item -LiteralPath $extractDir.FullName -Force -ErrorAction SilentlyContinue
+              if ($current -and (Test-PreviewDirectory $current)) {
+                  Remove-Item -LiteralPath $current.FullName -Recurse -Force
               }
           }

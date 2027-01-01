@@ -28,16 +28,18 @@ function Test-ChildOfDirectory {
         [Parameter(Mandatory)][string]$Candidate,
         [Parameter(Mandatory)][string]$Parent
     )
-    $resolvedParent = (Resolve-Path -LiteralPath $Parent).Path.TrimEnd('\')
-    $resolvedCandidate = (Resolve-Path -LiteralPath $Candidate).Path
-    $resolvedCandidate.StartsWith($resolvedParent + '\', [StringComparison]::OrdinalIgnoreCase)
+    $base = Get-Item -LiteralPath $Parent -Force
+    $child = Get-Item -LiteralPath $Candidate -Force
+    $child.PSIsContainer -and $null -ne $child.Parent -and
+        !($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        [string]::Equals($child.Parent.FullName, $base.FullName, [StringComparison]::OrdinalIgnoreCase)
 }
 
-$tempBase = (Resolve-Path -LiteralPath $env:TEMP).Path.TrimEnd('\')
+$tempBase = (Get-Item -LiteralPath $env:TEMP -Force).FullName
 $root = New-Item -ItemType Directory -Path (Join-Path $tempBase ('luxion-verify-script-test-' + [guid]::NewGuid()))
 $distRoot = New-Item -ItemType Directory -Path (Join-Path $tempBase ('luxion-verify-dist-test-' + [guid]::NewGuid()))
-$resolvedRoot = (Resolve-Path -LiteralPath $root.FullName).Path
-$resolvedDistRoot = (Resolve-Path -LiteralPath $distRoot.FullName).Path
+$resolvedRoot = $root.FullName
+$resolvedDistRoot = $distRoot.FullName
 if (!(Test-ChildOfDirectory -Candidate $resolvedRoot -Parent $tempBase) -or
     !(Test-ChildOfDirectory -Candidate $resolvedDistRoot -Parent $tempBase)) {
     throw 'Fixture directory resolved outside the temporary folder.'
